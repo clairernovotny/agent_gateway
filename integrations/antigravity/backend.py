@@ -7,7 +7,7 @@ import signal, shutil, hashlib, atexit
 # The protocol and policy checks below are asserts, which python -O would remove.
 if not __debug__:sys.exit('Refusing to run with Python optimizations enabled')
 os.umask(0o077)
-live=Path(tempfile.mkdtemp(dir='/private/tmp',prefix='neon-public-'))
+live=Path(tempfile.mkdtemp(dir='/private/tmp',prefix='antigravity-mcp-'))
 atexit.register(shutil.rmtree,live,ignore_errors=True)
 lane=live/'lane'
 worker=live/'worker'
@@ -65,7 +65,7 @@ if digest(A)!=pins['agy']['sha256'] or digest(root/'vmlinux')!=pins['kernel']['s
 img=pins['container']['image']
 bin=installed['container']
 assert json.loads(sp.check_output([bin,'image','inspect',img],timeout=10))[0]['id']==pins['container']['image_id']
-name='neon-public-'+secrets.token_hex(6)
+name='antigravity-mcp-'+secrets.token_hex(6)
 args=[bin,'run','--name',name,'--rm','--interactive','--init','--kernel',str(root/'vmlinux'),'--network','none','--no-dns','--read-only','--tmpfs','/tmp:size=96M,mode=1777','--user',f'{os.getuid()}:{os.getgid()}','--volume',str(root/'release')+':/release:ro','--volume',str(root/'vm')+':/fixture:ro','--volume',str(lane)+':/public:ro','--entrypoint','/usr/local/bin/node',img,'/fixture/control.mjs']
 cli=agent+['acp','--sandbox','--include-default-customizations=false','--disable-telemetry','--log-file',str(worker/'logs/agy.log'),'--gemini-dir',str(worker/'home/.gemini'),'--app-data-dir','antigravity-cli']
 def start(argv,env):
@@ -74,6 +74,16 @@ def send(out,v):
  data=(json.dumps(v,separators=(',',':'))+'\n').encode()
  while data:data=data[out.write(data):]
 def quit(*_):raise SystemExit(0)
+# Model and thought_level values the worker advertised for each open native session, refreshed from its own replies.
+offered={}
+asked={}
+def advertised(options):
+ found={}
+ for o in options or []:
+  if o.get('id') in ('model','thought_level') and o.get('type')=='select':
+   # Select options are either flat or grouped under {group,name,options}.
+   found[o['id']]={x['value'] for g in o['options'] for x in (g['options'] if 'options' in g else [g])}
+ return found
 signal.signal(signal.SIGTERM,quit)
 signal.signal(signal.SIGINT,quit)
 m=w=None
@@ -100,6 +110,17 @@ try:
     send(m.stdin,{'mcp':v})
    elif inp==w.stdout:
     if v.get('method')=='session/update' and v['params']['update'].get('sessionUpdate') in ('tool_call','tool_call_update'):sys.exit('Unexpected worker tool')
+    if 'method' not in v and v.get('id') in asked:
+     meth,params=asked.pop(v['id'])
+     res=v.get('result')
+     if isinstance(res,dict) and meth=='session/new':offered[res['sessionId']]=advertised(res.get('configOptions'))
+     if isinstance(res,dict) and meth=='session/set_config_option' and params['sessionId'] in offered:offered[params['sessionId']]=advertised(res.get('configOptions'))
+     if 'result' in v and meth=='session/close':offered.pop(params['sessionId'],None)
+    if v.get('method')=='session/update':
+     sid=v['params'].get('sessionId')
+     # Updates reach the Gateway only for a session that is open, so nothing is routed into a sibling or a closed session.
+     if sid not in offered:continue
+     if v['params']['update'].get('sessionUpdate')=='config_option_update':offered[sid]=advertised(v['params']['update'].get('configOptions'))
     send(m.stdin,{'acp':v})
    elif 'mcp' in v:send(sys.stdout.buffer,v['mcp'])
    elif 'acp' in v:
@@ -109,8 +130,13 @@ try:
     if meth=='session/new':
      assert a['params']=={'cwd':'/public','mcpServers':[]}
      a['params']['cwd']=str(lane)
-    if meth=='session/set_config_option':assert a['params']['configId']=='thought_level' and a['params']['value'] in ('low','medium','high','xhigh')
+    if meth=='session/set_config_option':
+     p=a['params']
+     assert set(p)=={'sessionId','configId','value'} and isinstance(p['value'],str)
+     assert p['value'] in offered.get(p['sessionId'],{}).get(p['configId'],())
+    if meth and 'id' in a:asked[a['id']]=(meth,a['params'])
     if meth=='session/prompt':
+     assert a['params']['sessionId'] in offered
      assert json.loads(plug.read_text())['plugins']=={'swarm':{'enabled':False}} and not list((worker/'home/.gemini/config').rglob('hooks.json'))
      assert json.loads(settings.read_text())['permissions']['deny']==denies
     send(w.stdin,a)

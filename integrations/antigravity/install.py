@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Install the pinned ACP Gateway 1.9.0 + isolated Antigravity launcher. See README.md."""
+"""Install the antigravity MCP server: pinned ACP Gateway 1.9.0 with isolated Antigravity CLI workers. See README.md."""
 import argparse, base64, hashlib, json, os, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PINS = json.loads((HERE / 'pins.json').read_text())
 FILES = ['backend.py', 'official.sb', 'pins.json', 'serve.mjs', 'vm/control.mjs', 'vm/lane.mjs']
-NAME = 'railyard-neon'
+NAME = 'antigravity'
+LEGACY = 'railyard-neon'
 
 
 def fail(msg):
@@ -160,7 +161,7 @@ def resolve_image(container):
 
 def main(argv=None, source=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--prefix', type=Path, default=Path.home() / '.local/share' / NAME)
+    p.add_argument('--prefix', type=Path, default=Path.home() / '.local/share/antigravity-mcp')
     p.add_argument('--kernel', help='pinned vmlinux or pinned kata-static archive (default: download archive)')
     p.add_argument('--npm-tarball', help='acp-gateway-daemon-1.9.0.tgz (default: download from npm)')
     p.add_argument('--node', help='Node 24 executable (default: node on PATH)')
@@ -175,9 +176,11 @@ def main(argv=None, source=None):
     if sp.run(['git', '-C', HERE, 'ls-files', '--error-unmatch', 'launch.in', *FILES], capture_output=True).returncode:
         fail('every integration file must be committed so install.json names its source')
     tools = resolve_tools(args)
-    if args.register and sp.run(['codex', 'mcp', 'get', NAME], capture_output=True).returncode == 0:
-        fail(f'{NAME} is already registered, remove it first with: codex mcp remove {NAME}')
     prefix = args.prefix.expanduser().absolute()
+    serve = str(prefix / 'current' / 'serve.mjs')
+    existing = registration(NAME) if args.register else None
+    if existing and existing != (tools['node'], [serve]):
+        fail(f'{NAME} is already registered to another command, leaving it unchanged. Remove it first with: codex mcp remove {NAME}')
     versions = prefix / 'versions'
     version = f'{PINS["gateway"]["version"]}-{PINS["gateway"]["commit"][:7]}-{head[:12]}'
     target = versions / version
@@ -204,8 +207,8 @@ def main(argv=None, source=None):
         stage.rename(target)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    cmd = ['codex', 'mcp', 'add', NAME, '--', tools['node'], str(prefix / 'current' / 'serve.mjs')]
-    if args.register and sp.run(cmd).returncode != 0:
+    cmd = ['codex', 'mcp', 'add', NAME, '--', tools['node'], serve]
+    if args.register and not existing and sp.run(cmd).returncode != 0:
         fail(f'registration failed, installed {target} but current is unchanged')
     link = prefix / '.current.tmp'
     link.unlink(missing_ok=True)
@@ -214,7 +217,18 @@ def main(argv=None, source=None):
     print(f'installed {target}\ncurrent -> versions/{version}')
     if not args.register:
         print('register with:\n  ' + shlex.join(cmd))
+    elif registration(LEGACY):
+        print(f'{LEGACY} from an earlier version is still registered. Remove it with: codex mcp remove {LEGACY}')
     return 0
+
+
+def registration(name):
+    """(command, args) of an existing Codex MCP registration, or None."""
+    r = sp.run(['codex', 'mcp', 'get', name, '--json'], capture_output=True, text=True)
+    if r.returncode:
+        return None
+    t = json.loads(r.stdout).get('transport') or {}
+    return t.get('command'), t.get('args')
 
 
 if __name__ == '__main__':

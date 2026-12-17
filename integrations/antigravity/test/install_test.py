@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 SRC = Path(__file__).resolve().parent.parent
-spec = importlib.util.spec_from_file_location('neon_install', SRC / 'install.py')
+spec = importlib.util.spec_from_file_location('antigravity_install', SRC / 'install.py')
 install = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(install)
 
@@ -23,7 +23,7 @@ def script(path, body):
 
 class InstallerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix='neon install test '))  # space exercises quoting
+        self.tmp = Path(tempfile.mkdtemp(prefix='antigravity install test '))  # space exercises quoting
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         t = self.tmp
         # Fake gateway source repo: a pinned gateway commit, then the integration files.
@@ -70,7 +70,7 @@ esac
 ''')
         self.codex_log = t / 'codex.log'
         self.codex_get = 1
-        script(bin_ / 'codex', f'[ "$2" = get ] && exit $(cat "{t}/get-status"); printf "%s\\n" "$@" > "{self.codex_log}"\n')
+        script(bin_ / 'codex', f'[ "$2" = get ] && {{ cat "{t}/get-output" 2>/dev/null; exit $(cat "{t}/get-status"); }}; printf "%s\\n" "$@" > "{self.codex_log}"\n')
         self.state = state
         pins = json.loads(json.dumps(install.PINS))
         pins['gateway'].update(commit=commit, tree=tree, files=count, manifest_sha256=digest)
@@ -114,7 +114,7 @@ esac
         info = json.loads((v / 'install.json').read_text())
         self.assertEqual(info['integration_commit'], git(self.repo, 'rev-parse', 'HEAD'))
         self.assertEqual(info['agy'], os.path.realpath(self.agy))
-        self.assertIn("codex mcp add railyard-neon -- ", out)
+        self.assertIn("codex mcp add antigravity -- ", out)
         self.assertIn(f"'{self.prefix}/current/serve.mjs'", out)
         self.assertFalse(self.codex_log.exists())
         # A failed upgrade keeps the previous version current and leaves no staging directory.
@@ -134,7 +134,7 @@ esac
     def test_register(self):
         self.run_install('--register')
         args = self.codex_log.read_text().splitlines()
-        self.assertEqual(args[:4], ['mcp', 'add', 'railyard-neon', '--'])
+        self.assertEqual(args[:4], ['mcp', 'add', 'antigravity', '--'])
         self.assertEqual(args[5], f'{self.prefix}/current/serve.mjs')
 
     def test_register_leaves_existing_registration(self):
@@ -142,10 +142,19 @@ esac
         first = self.current()
         git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
         self.codex_get = 0
+        (self.tmp / 'get-output').write_text(json.dumps({'transport': {'command': '/other/node', 'args': ['other.mjs']}}))
         with self.assertRaises(SystemExit):
             self.run_install('--register')
         self.assertFalse(self.codex_log.exists())
         self.assertEqual(self.current(), first)
+
+    def test_matching_registration_is_kept(self):
+        self.codex_get = 0
+        node = os.path.realpath(self.tmp / 'bin/node')
+        (self.tmp / 'get-output').write_text(json.dumps({'transport': {'command': node, 'args': [f'{self.prefix}/current/serve.mjs']}}))
+        self.run_install('--register')
+        self.assertFalse(self.codex_log.exists(), 'no second codex mcp add')
+        self.assertTrue((self.prefix / 'current').exists())
 
     def test_failed_registration_keeps_current(self):
         self.run_install()
@@ -206,7 +215,7 @@ class LaunchTest(unittest.TestCase):
     """Runs the rendered launch with stand-ins for the container CLI and the worker."""
 
     def launch(self, agy_body='while read -r l; do :; done\n', run_body='while read -r l; do :; done; : > "$T/eof"'):
-        t = Path(tempfile.mkdtemp(prefix='neon-launch-'))
+        t = Path(tempfile.mkdtemp(prefix='antigravity-launch-'))
         self.addCleanup(shutil.rmtree, t, ignore_errors=True)
         v = t / 'version'
         v.mkdir()
