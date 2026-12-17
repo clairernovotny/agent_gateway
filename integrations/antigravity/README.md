@@ -15,7 +15,7 @@ One launcher, one container and one worker serve every session of an MCP connect
 
 `backend.py` allows only the expected MCP and ACP methods and read-only sessions in the empty work directory. It stops if the worker reports a tool call. For each open session it records the `model` and `thought_level` choices the worker advertised for that session, and forwards a settings change only when it names one of them. Mode and other settings stay unchanged. Prompts must name an open session, and worker updates for a session that is not open are dropped. Before starting, it rechecks the worker, kernel and container image digests against `pins.json`.
 
-When its input ends, `backend.py` closes the input of both processes and gives them 12 seconds together to exit before stopping them. It exits with status 0 only when both exited on their own with status 0.
+When its input ends, `backend.py` closes the input of both processes and gives them 9 seconds together to exit before stopping them. The controller reports the Gateway's own exit status and stops the Gateway with a failure status if it is still running after 5 seconds. If the container CLI failed or was stopped, `backend.py` deletes its own named container and confirms that it is gone. It exits with status 0 only when both processes exited on their own with status 0. All of this fits within the adapter's 20-second shutdown limit.
 
 ## Use from Codex
 
@@ -39,9 +39,9 @@ By default one `research` call is the whole job. The server opens a session, app
 
 `closed: true` means the Gateway acknowledged closing exactly that session. Closing one session never affects other sessions or stops the container.
 
-For follow-up questions, pass `keepSession: true` on the first call. The result then includes `sessionId` and `closed: false`. Pass that `sessionId` with each follow-up on the same MCP connection, and the session keeps its model and effort. Sessions do not carry over to a new connection or a restarted server. Call `close_session` with the `sessionId` when you are done. If no request arrives within 45 seconds after a response, the server closes the session itself and rejects its ID afterwards.
+For follow-up questions, pass `keepSession: true` on the first call. The result then includes `sessionId` and `closed: false`. Pass that `sessionId` with each follow-up on the same MCP connection. Each follow-up names its model and effort again. They can differ from the previous call, because the server applies and checks the session's settings before every prompt. Sessions do not carry over to a new connection or a restarted server. Call `close_session` with the `sessionId` when you are done. If no request arrives within 45 seconds after a response, the server closes the session itself and rejects its ID afterwards.
 
-Requests can run at the same time. Each one uses its own session with its own model and effort, and a session handles one request at a time. The adapter sets no fixed limit on concurrent sessions. Provider quota and the Mac's resources are the practical limits.
+Requests can run at the same time. Each one uses its own session with its own model and effort, and a session handles one request at a time. The adapter adds no limit of its own and guarantees no capacity. ACP Gateway 1.9.0 allows at most 64 live or pending sessions per root, and the adapter's read-only session counts as one of them. Provider quota and the Mac's resources can limit concurrency further.
 
 The server never substitutes a model or effort. If the requested model or effort is not offered for the session, the request fails before anything is sent. Every result carries the same fields twice, as `structuredContent` and as JSON text in `content`.
 
@@ -104,7 +104,7 @@ The installer prints the registration command and changes no Codex configuration
 codex mcp add antigravity -- "/path/to/node24" "$HOME/.local/share/antigravity-mcp/current/serve.mjs"
 ```
 
-With `--register`, the installer checks the existing `antigravity` registration before installing. If it already runs this command, the installer leaves it as it is. If it runs anything else, the installer stops without changing it. Otherwise it registers the server after the new version passes every check and switches `current` only if registration succeeds. It never changes other server names. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
+With `--register`, the installer checks the existing `antigravity` registration before installing. If it already runs this command, the installer leaves it as it is. If it runs anything else, the installer stops without changing it, and you replace it as described in [Recover from a moved Node or Antigravity](#recover-from-a-moved-node-or-antigravity). Otherwise it registers the server after the new version passes every check and switches `current` only if registration succeeds. It never changes other server names. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
 
 Restart Codex after adding, changing or removing the registration so it picks up the change.
 
@@ -127,6 +127,19 @@ Earlier versions installed the same integration as `railyard-neon` under `~/.loc
 codex mcp remove railyard-neon
 rm -rf "$HOME/.local/share/railyard-neon"
 ```
+
+## Recover from a moved Node or Antigravity
+
+The installer records real paths, and the registration stores the Node path itself. After Node or Antigravity moves, Codex cannot start the server until both are updated. The installer will not rebuild a version directory that already exists, so remove the current one first when the fork checkout is still at the same commit.
+
+```sh
+codex mcp remove antigravity
+prefix="$HOME/.local/share/antigravity-mcp"
+rm -rf "$prefix/versions/$(basename "$(readlink "$prefix/current")")"
+python3 integrations/antigravity/install.py --node "/path/to/node24" --agy "/path/to/agy" --register
+```
+
+Then restart Codex. Until the reinstall succeeds, `current` points at the removed directory. Roll back to another version if the reinstall cannot finish.
 
 ## Upgrade
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Install the antigravity MCP server: pinned ACP Gateway 1.9.0 with isolated Antigravity CLI workers. See README.md."""
-import argparse, base64, hashlib, json, os, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, time, urllib.request
+import argparse, base64, hashlib, json, os, secrets, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -209,11 +209,14 @@ def main(argv=None, source=None):
         shutil.rmtree(stage, ignore_errors=True)
     cmd = ['codex', 'mcp', 'add', NAME, '--', tools['node'], serve]
     if args.register and not existing and sp.run(cmd).returncode != 0:
-        fail(f'registration failed, installed {target} but current is unchanged')
-    link = prefix / '.current.tmp'
-    link.unlink(missing_ok=True)
-    link.symlink_to(Path('versions') / version)
-    link.replace(prefix / 'current')
+        shutil.rmtree(target)  # this attempt created it, so a retry can install it again
+        fail('registration failed, current is unchanged')
+    link = prefix / f'.current-{secrets.token_hex(8)}'  # private to this run, so concurrent installs cannot swap links
+    try:
+        link.symlink_to(Path('versions') / version)
+        link.replace(prefix / 'current')
+    finally:
+        link.unlink(missing_ok=True)
     print(f'installed {target}\ncurrent -> versions/{version}')
     if not args.register:
         print('register with:\n  ' + shlex.join(cmd))

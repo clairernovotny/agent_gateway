@@ -28,5 +28,6 @@ host.on('line',l=>{
  if (v.mcp) child.stdin.write(JSON.stringify(v.mcp)+'\n')
  if (v.acp) stream.write(JSON.stringify(v.acp)+'\n')
 })
-host.on('close',()=>{child.stdin.end();stream?.end();server.close();setTimeout(()=>process.exit(0),1000).unref()})
+// Success comes only from the Gateway's own exit status. A Gateway still running after 5 s is stopped and reported as failed.
+host.on('close',()=>{child.stdin.end();stream?.end();server.close();setTimeout(()=>{child.kill('SIGKILL');process.exit(1)},5000).unref()})
 send({ready:process.version,net:Object.keys(os.networkInterfaces())})

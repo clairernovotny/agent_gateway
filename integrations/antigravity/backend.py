@@ -87,6 +87,7 @@ def advertised(options):
 signal.signal(signal.SIGTERM,quit)
 signal.signal(signal.SIGINT,quit)
 m=w=None
+partial={}
 try:
  m=start(args,os.environ)
  w=start(cli,env)
@@ -94,69 +95,83 @@ try:
   ready=select.select([sys.stdin.buffer.raw,m.stdout,w.stdout],[],[],180)[0]
   if not ready:break
   for inp in ready:
-   line=inp.readline(8000000)
-   if not line:quit()
-   v=json.loads(line)
-   if inp==sys.stdin.buffer.raw:
-    if v.get('method')=='tools/call':
-     a=v['params']['arguments']
-     method=v['params']['name']
-     assert method in ['agent_acp_session_open','agent_acp_config','agent_acp_run','agent_acp_wait','agent_acp_cancel','agent_acp_session']
-     if method=='agent_acp_session_open':
-      assert a['cwd']=='/public' and a['provider']=='agy' and a['permissionPolicy']=='read_only'
-      assert not(a.get('mcpServers') or a.get('additionalDirectories'))
-     if method=='agent_acp_session':assert a['action']=='close'
-    else:assert v.get('method') in ('initialize','notifications/initialized','notifications/cancelled','tools/list','ping')
-    send(m.stdin,{'mcp':v})
-   elif inp==w.stdout:
-    if v.get('method')=='session/update' and v['params']['update'].get('sessionUpdate') in ('tool_call','tool_call_update'):sys.exit('Unexpected worker tool')
-    if 'method' not in v and v.get('id') in asked:
-     meth,params=asked.pop(v['id'])
-     res=v.get('result')
-     if isinstance(res,dict) and meth=='session/new':offered[res['sessionId']]=advertised(res.get('configOptions'))
-     if isinstance(res,dict) and meth=='session/set_config_option' and params['sessionId'] in offered:offered[params['sessionId']]=advertised(res.get('configOptions'))
-     if 'result' in v and meth=='session/close':offered.pop(params['sessionId'],None)
-    if v.get('method')=='session/update':
-     sid=v['params'].get('sessionId')
-     # Updates reach the Gateway only for a session that is open, so nothing is routed into a sibling or a closed session.
-     if sid not in offered:continue
-     if v['params']['update'].get('sessionUpdate')=='config_option_update':offered[sid]=advertised(v['params']['update'].get('configOptions'))
-    send(m.stdin,{'acp':v})
-   elif 'mcp' in v:send(sys.stdout.buffer,v['mcp'])
-   elif 'acp' in v:
-    a=v['acp']
-    meth=a.get('method','')
-    assert meth in ('initialize','session/new','session/set_config_option','session/prompt','session/close','session/cancel','')
-    if meth=='session/new':
-     assert a['params']=={'cwd':'/public','mcpServers':[]}
-     a['params']['cwd']=str(lane)
-    if meth=='session/set_config_option':
-     p=a['params']
-     assert set(p)=={'sessionId','configId','value'} and isinstance(p['value'],str)
-     assert p['value'] in offered.get(p['sessionId'],{}).get(p['configId'],())
-    if meth and 'id' in a:asked[a['id']]=(meth,a['params'])
-    if meth=='session/prompt':
-     assert a['params']['sessionId'] in offered
-     assert json.loads(plug.read_text())['plugins']=={'swarm':{'enabled':False}} and not list((worker/'home/.gemini/config').rglob('hooks.json'))
-     assert json.loads(settings.read_text())['permissions']['deny']==denies
-    send(w.stdin,a)
+   # Read what is available and keep partial frames per stream, so a child stalled mid-frame cannot block adapter EOF.
+   chunk=os.read(inp.fileno(),65536)
+   if not chunk:quit()
+   *frames,rest=(partial.get(inp,b'')+chunk).split(b'\n')
+   if len(rest)>8000000:sys.exit('Oversized frame')
+   partial[inp]=rest
+   for line in frames:
+    if not line.strip():continue
+    v=json.loads(line)
+    if inp==sys.stdin.buffer.raw:
+     if v.get('method')=='tools/call':
+      a=v['params']['arguments']
+      method=v['params']['name']
+      assert method in ['agent_acp_session_open','agent_acp_config','agent_acp_run','agent_acp_wait','agent_acp_cancel','agent_acp_session']
+      if method=='agent_acp_session_open':
+       assert a['cwd']=='/public' and a['provider']=='agy' and a['permissionPolicy']=='read_only'
+       assert not(a.get('mcpServers') or a.get('additionalDirectories'))
+      if method=='agent_acp_session':assert a['action']=='close'
+     else:assert v.get('method') in ('initialize','notifications/initialized','notifications/cancelled','tools/list','ping')
+     send(m.stdin,{'mcp':v})
+    elif inp==w.stdout:
+     if v.get('method')=='session/update' and v['params']['update'].get('sessionUpdate') in ('tool_call','tool_call_update'):sys.exit('Unexpected worker tool')
+     if 'method' not in v and v.get('id') in asked:
+      meth,params=asked.pop(v['id'])
+      res=v.get('result')
+      if isinstance(res,dict) and meth=='session/new':offered[res['sessionId']]=advertised(res.get('configOptions'))
+      if isinstance(res,dict) and meth=='session/set_config_option' and params['sessionId'] in offered:offered[params['sessionId']]=advertised(res.get('configOptions'))
+      if 'result' in v and meth=='session/close':offered.pop(params['sessionId'],None)
+     if v.get('method')=='session/update':
+      sid=v['params'].get('sessionId')
+      # Updates reach the Gateway only for a session that is open, so nothing is routed into a sibling or a closed session.
+      if sid not in offered:continue
+      if v['params']['update'].get('sessionUpdate')=='config_option_update':offered[sid]=advertised(v['params']['update'].get('configOptions'))
+     send(m.stdin,{'acp':v})
+    elif 'mcp' in v:send(sys.stdout.buffer,v['mcp'])
+    elif 'acp' in v:
+     a=v['acp']
+     meth=a.get('method','')
+     assert meth in ('initialize','session/new','session/set_config_option','session/prompt','session/close','session/cancel','')
+     if meth=='session/new':
+      assert a['params']=={'cwd':'/public','mcpServers':[]}
+      a['params']['cwd']=str(lane)
+     if meth=='session/set_config_option':
+      p=a['params']
+      assert set(p)=={'sessionId','configId','value'} and isinstance(p['value'],str)
+      assert p['value'] in offered.get(p['sessionId'],{}).get(p['configId'],())
+     if meth and 'id' in a:asked[a['id']]=(meth,a['params'])
+     if meth=='session/prompt':
+      assert a['params']['sessionId'] in offered
+      assert json.loads(plug.read_text())['plugins']=={'swarm':{'enabled':False}} and not list((worker/'home/.gemini/config').rglob('hooks.json'))
+      assert json.loads(settings.read_text())['permissions']['deny']==denies
+     send(w.stdin,a)
 finally:
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
- # End both inputs first so the children shut down in parallel within one grace period, below the adapter's 20 s limit.
- for child in (w,m):
-  if child:
-   try:child.stdin.close()
-   except OSError:pass
+ children=[c for c in (w,m) if c]
+ # End both inputs first so the children stop in parallel. Grace, stop and VM removal stay within the adapter's 20 s limit.
+ for c in children:
+  try:c.stdin.close()
+  except OSError:pass
  clean=True
- deadline=time.monotonic()+12
- for child in (w,m):
-  if child:
-   try:clean=child.wait(timeout=max(0,deadline-time.monotonic()))==0 and clean
-   except sp.TimeoutExpired:
-    clean=False
-    child.terminate()
-    try:child.wait(timeout=3)
-    except sp.TimeoutExpired:child.kill();child.wait()
+ deadline=time.monotonic()+9
+ for c in children:
+  try:clean=c.wait(timeout=max(0,deadline-time.monotonic()))==0 and clean
+  except sp.TimeoutExpired:clean=False
+ late=[c for c in children if c.poll() is None]
+ for c in late:c.terminate()
+ deadline=time.monotonic()+3
+ for c in late:
+  try:c.wait(timeout=max(0,deadline-time.monotonic()))
+  except sp.TimeoutExpired:c.kill();c.wait()
  gate.shutdown()
+ # A container CLI that failed or was killed may have skipped its --rm cleanup, so remove this launcher's own VM by name.
+ if m and m.returncode!=0:
+  try:
+   sp.run([bin,'delete','--force',name],stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL,timeout=3)
+   gone=sp.run([bin,'inspect',name],stdin=sp.DEVNULL,capture_output=True,text=True,timeout=3)
+  except sp.TimeoutExpired:gone=None
+  if not gone or gone.returncode==0 or 'not found' not in gone.stderr:sys.exit(f'Container {name} may still be running')
  # Only a normal exit of both children counts as a verified teardown.
  if not clean:sys.exit('Worker or controller did not exit cleanly')

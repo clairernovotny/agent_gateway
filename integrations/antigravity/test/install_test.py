@@ -1,7 +1,7 @@
 """Offline installer tests. No network, container, provider or Codex config is touched.
 Run: python3 -m unittest discover -s integrations/antigravity/test -p '*_test.py'
 """
-import base64, hashlib, importlib.util, io, json, os, re, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, unittest
+import base64, hashlib, importlib.util, io, json, os, re, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, time, unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -58,6 +58,8 @@ class InstallerTest(unittest.TestCase):
         self.kernel.write_bytes(b'kernel')
         bin_ = t / 'bin'
         bin_.mkdir()
+        if shutil.which('zstd'):  # keep zstd visible after PATH is narrowed below
+            (bin_ / 'zstd').symlink_to(shutil.which('zstd'))
         self.agy = bin_ / 'agy'
         script(self.agy, 'exit 0\n')
         script(bin_ / 'node', 'echo v24.1.0\n')
@@ -164,6 +166,12 @@ esac
         with self.assertRaises(SystemExit):
             self.run_install('--register')
         self.assertEqual(self.current(), first)
+        self.assertEqual(sorted(p.name for p in (self.prefix / 'versions').iterdir()), [first.split('/')[1]])
+        script(self.tmp / 'bin/codex', f'[ "$2" = get ] && exit 1; printf "%s\\n" "$@" > "{self.codex_log}"\n')
+        self.run_install('--register')  # a retry after fixing Codex installs and registers
+        self.assertNotEqual(self.current(), first)
+        self.assertTrue(self.codex_log.exists())
+        self.assertEqual([p.name for p in self.prefix.iterdir() if p.name.startswith('.current')], [])
 
     def test_homebrew_wrapper_resolves_to_signed_binary(self):
         cask = self.tmp / 'cask'
@@ -214,7 +222,8 @@ esac
 class LaunchTest(unittest.TestCase):
     """Runs the rendered launch with stand-ins for the container CLI and the worker."""
 
-    def launch(self, agy_body='while read -r l; do :; done\n', run_body='while read -r l; do :; done; : > "$T/eof"'):
+    def launch(self, agy_body='while read -r l; do :; done\n', run_body='while read -r l; do :; done; : > "$T/eof"',
+               inspect_body='echo "Error: container not found: $2" >&2; exit 1'):
         t = Path(tempfile.mkdtemp(prefix='antigravity-launch-'))
         self.addCleanup(shutil.rmtree, t, ignore_errors=True)
         v = t / 'version'
@@ -233,6 +242,8 @@ class LaunchTest(unittest.TestCase):
 case "$1" in
 image) echo '[{{"id":"abc"}}]';;
 run) : > "$T/started"; {run_body};;
+delete) echo "$3" >> "$T/deleted";;
+inspect) {inspect_body};;
 esac
 ''')
         pins = json.loads((SRC / 'pins.json').read_text())
@@ -242,7 +253,9 @@ esac
         (v / 'pins.json').write_text(json.dumps(pins))
         (v / 'install.json').write_text(json.dumps({'agy': str(agy), 'container': str(container)}))
         p = sp.Popen([str(v / 'launch')], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, env={'HOME': str(t)})
+        started = time.monotonic()
         _, err = p.communicate(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n', timeout=60)
+        self.assertLess(time.monotonic() - started, 20, 'teardown fits the adapter limit')
         self.assertTrue((t / 'started').exists(), err)
         return p.returncode, t, err
 
@@ -250,19 +263,28 @@ esac
         code, t, err = self.launch()
         self.assertEqual(code, 0, err)
         self.assertTrue((t / 'eof').exists(), 'controller saw a clean end of input')
+        self.assertFalse((t / 'deleted').exists(), 'a clean exit leaves VM removal to --rm')
 
     def test_controller_failure_exits_nonzero(self):
-        code, _, err = self.launch(run_body='while read -r l; do :; done; exit 7')
+        code, t, err = self.launch(run_body='while read -r l; do :; done; exit 7')
         self.assertNotEqual(code, 0, err)
+        self.assertRegex((t / 'deleted').read_text(), r'^antigravity-mcp-[0-9a-f]{12}\n$')
 
     def test_worker_failure_exits_nonzero(self):
         code, t, err = self.launch(agy_body='while read -r l; do :; done; exit 5\n')
         self.assertNotEqual(code, 0, err)
         self.assertTrue((t / 'eof').exists(), 'controller still exited normally')
 
-    def test_forced_stop_exits_nonzero(self):
-        code, _, err = self.launch(run_body='while :; do sleep 1; done')  # ignores end of input
+    def test_forced_stop_mid_frame_exits_nonzero(self):
+        # The controller stalls inside a frame and ignores end of input.
+        code, t, err = self.launch(run_body='printf \'{"acp":\'; while :; do sleep 1; done')
         self.assertNotEqual(code, 0, err)
+        self.assertTrue((t / 'deleted').exists(), 'killed container CLI is followed by VM removal')
+
+    def test_unconfirmed_vm_removal_exits_nonzero(self):
+        code, _, err = self.launch(run_body='while read -r l; do :; done; exit 7', inspect_body='echo "[]"')
+        self.assertNotEqual(code, 0, err)
+        self.assertIn(b'may still be running', err)
 
 
 WORKER = r"""
@@ -307,6 +329,8 @@ CONTROLLER = r"""
 import json, sys
 if sys.argv[1] == 'image':
     print(json.dumps([{'id': 'abc'}])); sys.exit()
+if sys.argv[1] in ('delete', 'inspect'):
+    sys.exit(print('Error: container not found', file=sys.stderr) or 1)
 STEPS, LOG = @ARGS@
 def recv(want):
     for line in sys.stdin:
