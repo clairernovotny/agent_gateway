@@ -1,4 +1,4 @@
-import os, threading, subprocess as sp, socket, socketserver, select, json, sys, tempfile, secrets
+import os, threading, subprocess as sp, socket, socketserver, select, time, json, sys, tempfile, secrets
 from pathlib import Path
 root=Path(__file__).absolute().parent
 pins=json.loads((root/'pins.json').read_text())
@@ -116,12 +116,21 @@ try:
     send(w.stdin,a)
 finally:
  signal.signal(signal.SIGTERM,signal.SIG_IGN)
+ # End both inputs first so the children shut down in parallel within one grace period, below the adapter's 20 s limit.
  for child in (w,m):
   if child:
-   child.stdin.close()
-   try:child.wait(timeout=5)
+   try:child.stdin.close()
+   except OSError:pass
+ clean=True
+ deadline=time.monotonic()+12
+ for child in (w,m):
+  if child:
+   try:clean=child.wait(timeout=max(0,deadline-time.monotonic()))==0 and clean
    except sp.TimeoutExpired:
+    clean=False
     child.terminate()
     try:child.wait(timeout=3)
     except sp.TimeoutExpired:child.kill();child.wait()
  gate.shutdown()
+ # Only a normal exit of both children counts as a verified teardown.
+ if not clean:sys.exit('Worker or controller did not exit cleanly')

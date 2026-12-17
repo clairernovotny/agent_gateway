@@ -203,22 +203,27 @@ esac
 
 
 class LaunchTest(unittest.TestCase):
-    def test_end_of_input_exits_zero(self):
+    """Runs the rendered launch with stand-ins for the container CLI and the worker."""
+
+    def launch(self, agy_body='while read -r l; do :; done\n', run_body='while read -r l; do :; done; : > "$T/eof"'):
         t = Path(tempfile.mkdtemp(prefix='neon-launch-'))
         self.addCleanup(shutil.rmtree, t, ignore_errors=True)
         v = t / 'version'
         v.mkdir()
-        for f in ('backend.py', 'official.sb', 'vm/control.mjs', 'vm/lane.mjs'):
+        for f in ('backend.py', 'vm/control.mjs', 'vm/lane.mjs'):
             (v / f).parent.mkdir(exist_ok=True)
             shutil.copy(SRC / f, v / f)
+        # The real profile only allows the signed agy binary to run, so the stand-in needs a permissive one.
+        (v / 'official.sb').write_text('(version 1)\n(allow default)\n')
         (v / 'launch').write_text((SRC / 'launch.in').read_text().replace('@PYTHON@', shlex.quote(sys.executable)))
         (v / 'launch').chmod(0o700)
         (v / 'vmlinux').write_bytes(b'kernel')
         agy, container = t / 'agy', t / 'container'
-        script(agy, 'while read -r l; do :; done\n')
-        script(container, f'''case "$1" in
+        script(agy, agy_body)
+        script(container, f'''T="{t}"
+case "$1" in
 image) echo '[{{"id":"abc"}}]';;
-run) : > "{t}/started"; while read -r l; do :; done; : > "{t}/eof";;
+run) : > "$T/started"; {run_body};;
 esac
 ''')
         pins = json.loads((SRC / 'pins.json').read_text())
@@ -228,9 +233,27 @@ esac
         (v / 'pins.json').write_text(json.dumps(pins))
         (v / 'install.json').write_text(json.dumps({'agy': str(agy), 'container': str(container)}))
         p = sp.Popen([str(v / 'launch')], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, env={'HOME': str(t)})
-        out, err = p.communicate(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n', timeout=60)
-        self.assertEqual(p.returncode, 0, err)
-        self.assertTrue((t / 'started').exists() and (t / 'eof').exists(), 'controller saw a clean end of input')
+        _, err = p.communicate(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n', timeout=60)
+        self.assertTrue((t / 'started').exists(), err)
+        return p.returncode, t, err
+
+    def test_end_of_input_exits_zero(self):
+        code, t, err = self.launch()
+        self.assertEqual(code, 0, err)
+        self.assertTrue((t / 'eof').exists(), 'controller saw a clean end of input')
+
+    def test_controller_failure_exits_nonzero(self):
+        code, _, err = self.launch(run_body='while read -r l; do :; done; exit 7')
+        self.assertNotEqual(code, 0, err)
+
+    def test_worker_failure_exits_nonzero(self):
+        code, t, err = self.launch(agy_body='while read -r l; do :; done; exit 5\n')
+        self.assertNotEqual(code, 0, err)
+        self.assertTrue((t / 'eof').exists(), 'controller still exited normally')
+
+    def test_forced_stop_exits_nonzero(self):
+        code, _, err = self.launch(run_body='while :; do sleep 1; done')  # ignores end of input
+        self.assertNotEqual(code, 0, err)
 
 
 class TrackedFilesTest(unittest.TestCase):
