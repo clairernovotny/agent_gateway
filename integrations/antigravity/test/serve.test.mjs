@@ -52,18 +52,38 @@ test('one call answers and closes its own session',async t=>{
   const result=await s.ask({effort:'high'})
   assert.equal(result.isError,undefined)
   assert.deepEqual(fields(result),{model:'gemini-4-neon',effort:'high',answer:'answer1',closed:true})
-  assert.deepEqual(s.events(),['initialize','session_open','config','config','config','run:hello','wait','wait','session'])
+  assert.deepEqual(s.events(),['initialize','session_open','config','config','config','run:hello','wait','wait','session','cleanup'])
   // The worker is gone, so a second single request gets a fresh backend.
   assert.equal(fields(await s.ask({prompt:'again'})).closed,true)
   assert.equal(s.count('initialize'),2)
   assert.equal(s.count('session'),2)
 })
 
-test('text-only gateway replies and a failed close acknowledgement still end closed',async t=>{
-  const s=await server(t,{textOnly:true,closeFails:true})
+test('text-only gateway replies work and close waits for slow launcher cleanup',async t=>{
+  const s=await server(t,{textOnly:true,slowExitMs:400})
   assert.deepEqual(fields(await s.ask({})),{model:'gemini-4-neon',effort:'medium',answer:'answer1',closed:true})
-  assert.equal(fields(await s.ask({})).answer,'answer1')
-  assert.equal(s.count('initialize'),2)
+  assert.equal(s.events().at(-1),'cleanup')
+})
+
+test('an unverified close is an error that keeps the answer and never replays the prompt',async t=>{
+  const s=await server(t)
+  for (const scenario of [{closeFails:true},{wrongReceipt:true},{exitCode:1}]) {
+    s.set(scenario)
+    const result=await s.ask({})
+    rejected(result,true,false)
+    const {error,...rest}=fields(result)
+    assert.deepEqual(rest,{model:'gemini-4-neon',effort:'medium',answer:'answer1',promptSent:true,closed:false})
+  }
+  // Each launcher was still torn down gracefully and each prompt ran exactly once.
+  assert.deepEqual([s.count('run:hello'),s.count('session'),s.count('cleanup')],[3,3,3])
+  s.set({})
+  const {sessionId}=fields(await s.ask({keepSession:true,prompt:'kept'}))
+  s.set({wrongReceipt:true})
+  const closing=await s.close(sessionId)
+  rejected(closing,false,false)
+  assert.equal(fields(closing).sessionId,sessionId)
+  rejected(await s.close(sessionId),false,false)
+  assert.deepEqual([s.count('run:kept'),s.count('session'),s.count('cleanup')],[1,4,4])
 })
 
 test('keepSession returns a structured ID for follow-up until explicit close',async t=>{
@@ -108,6 +128,12 @@ test('unverified effort or model closes the session before any prompt',async t=>
   rejected(await s.ask({prompt:'never'}),false,true)
   assert.equal(s.count('run:never'),0)
   assert.deepEqual([s.count('initialize'),s.count('session')],[2,2])
+  // A failure before any session exists makes no claim about closing.
+  s.set({openFails:true})
+  const early=await s.ask({prompt:'never'})
+  rejected(early,false,undefined)
+  assert.equal('closed' in fields(early),false)
+  assert.deepEqual([s.count('run:never'),s.count('session'),s.count('cleanup')],[0,2,3])
 })
 
 test('cancellation stops the run, closes the session and reports the prompt as sent',async t=>{
@@ -125,14 +151,14 @@ test('cancellation stops the run, closes the session and reports the prompt as s
   s.set({})
   const next=fields(await s.ask({prompt:'fresh'}))
   assert.equal(next.closed,true)
-  assert.deepEqual([s.count('cancel'),s.count('run:slow'),s.count('run:second'),s.count('run:fresh')],[1,1,0,1])
+  assert.deepEqual([s.count('cancel'),s.count('run:slow'),s.count('run:second'),s.count('run:fresh'),s.count('cleanup')],[1,1,0,1,2])
 })
 
 test('wrong-session results and a crashed gateway fail closed without a repeat prompt',async t=>{
   const s=await server(t,{wrongSession:true})
   rejected(await s.ask({prompt:'once',keepSession:true}),true,true)
   s.set({crashOnRun:true})
-  rejected(await s.ask({prompt:'crash'}),true,true)
+  rejected(await s.ask({prompt:'crash'}),true,false)
   s.set({})
   assert.equal(fields(await s.ask({prompt:'ok'})).answer,'answer1')
   assert.deepEqual([s.count('run:once'),s.count('run:crash'),s.count('initialize')],[1,1,3])
@@ -142,5 +168,5 @@ test('closing the connection closes a kept session',async t=>{
   const s=await server(t)
   await s.ask({keepSession:true})
   await s.stop()
-  assert.equal(s.count('session'),1)
+  assert.deepEqual([s.count('session'),s.count('cleanup')],[1,1])
 })

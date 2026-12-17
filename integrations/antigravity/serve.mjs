@@ -10,15 +10,17 @@ const model = 'gemini-4-neon'
 const efforts = ['low','medium','high','xhigh']
 const sessionId = {type:'string', minLength:1}
 const tools = [
-  {name:'neon_research', description:'Send self-contained public research to Google agy Neon and wait for the answer. Require explicit authorization for public content only. Never include private work, credentials, workspace or conversation context. By default one call is the whole job: the server opens a session, waits for the answer, closes the session itself and returns {model, effort, answer, closed:true}. Do not call neon_close afterwards. Pass keepSession:true only when you intend a follow-up: the result then carries sessionId and closed:false. Pass that sessionId to ask a follow-up. A session used with sessionId stays open until neon_close, and only one kept session can exist at a time. The same fields are returned in structuredContent and as JSON text. On failure the session is closed and the result states whether the prompt was sent.',
+  {name:'neon_research', description:'Send self-contained public research to Google agy Neon and wait for the answer. Require explicit authorization for public content only. Never include private work, credentials, workspace or conversation context. One call is the whole job by default: the server closes its own session and returns {model, effort, answer, closed:true}. Pass keepSession:true to get a sessionId for follow-ups. A session used with sessionId stays open until neon_close. Errors report promptSent and closed. If an error carries an answer, use it and do not resend the prompt.',
    inputSchema:{type:'object', additionalProperties:false, required:['prompt','effort','public'], properties:{
     prompt:{type:'string',minLength:1}, effort:{type:'string',enum:efforts}, public:{type:'boolean',enum:[true]},
-    keepSession:{type:'boolean',description:'Keep the new session open for follow-up calls. Default false. Ignored with sessionId, which always keeps the session.'},
-    sessionId:{...sessionId,description:'Follow-up on a session returned by an earlier keepSession:true call on this connection.'}}}},
-  {name:'neon_close',description:'Close a kept Neon research session (opened with keepSession:true on this connection). Not needed after a default neon_research call. Returns {sessionId, closed:true}.',
+    keepSession:{type:'boolean',description:'Keep the new session open for follow-ups. Default false. Ignored with sessionId.'},
+    sessionId:{...sessionId,description:'Session returned by an earlier keepSession:true call on this connection.'}}}},
+  {name:'neon_close',description:'Close a session kept with keepSession:true. Not needed after a default neon_research call. Returns {sessionId, closed:true}.',
    inputSchema:{type:'object',additionalProperties:false,required:['sessionId'],properties:{sessionId}}}
 ]
 const serverInfo = {name:'railyard-neon',version:'1.1.0'}
+// The launcher reaps its workers after stdin EOF and may need most of this before a forced kill.
+const exitMs = 20000
 const sessions = new Set()
 const pending = new Map()
 let child, seq=0, active, stopping=false
@@ -72,23 +74,26 @@ async function call(name,args) {
   if (!data || data.ok===false) throw Error()
   return data
 }
-// Ends the launcher and waits for its exit, so no worker outlives a closed session.
+// Ends the launcher on stdin EOF and waits for its own cleanup. True only for a normal exit.
 async function stopBackend() {
   const backend=child
   child=undefined
   sessions.clear()
   for (const finish of pending.values()) finish()
-  if (!backend || backend.exitCode!==null || backend.signalCode) return
-  const timer=setTimeout(()=>backend.kill('SIGKILL'),3000)
-  backend.stdin.end()
-  await once(backend,'exit')
-  clearTimeout(timer)
+  if (!backend) return false
+  if (backend.exitCode===null && !backend.signalCode) {
+    const timer=setTimeout(()=>backend.kill('SIGKILL'),exitMs)
+    backend.stdin.end()
+    await once(backend,'exit')
+    clearTimeout(timer)
+  }
+  return backend.exitCode===0
 }
+// Closed means the gateway acknowledged this exact session and the launcher then exited normally.
 async function close(sessionId) {
-  await call('session',{action:'close',sessionId}).catch(()=>{})
-  // The isolated gateway has a single agy stream per launcher, so its exit is the verified close.
-  await stopBackend()
-  return {sessionId,closed:true}
+  const acknowledged=await call('session',{action:'close',sessionId}).then(ack=>ack.closed===sessionId,()=>false)
+  // The isolated gateway has a single agy stream per launcher, so it is torn down either way.
+  return await stopBackend() && acknowledged
 }
 async function research({name,arguments:a},job) {
   const tool=tools.find(t=>t.name===name)
@@ -97,7 +102,8 @@ async function research({name,arguments:a},job) {
   if (Object.hasOwn(a,'sessionId') && !sessions.has(sessionId)) throw Error()
   if (name==='neon_close') {
     if (!sessionId) throw Error()
-    return close(sessionId)
+    return await close(sessionId) ? {sessionId,closed:true}
+      : {error:'Neon session close was not verified. The gateway was torn down.',sessionId,promptSent:false,closed:false}
   }
   if (a.public!==true || typeof prompt!=='string' || !prompt.trim() || !efforts.includes(effort)) throw Error()
   if (keepSession!==undefined && typeof keepSession!=='boolean') throw Error()
@@ -131,8 +137,8 @@ async function research({name,arguments:a},job) {
     const answer=task?.outcome?.result?.text
     if (task?.sessionId!==sessionId || task.status!=='completed' || typeof answer!=='string' || !answer.trim()) throw Error()
     if (keep) return {sessionId,model,effort,answer,closed:false}
-    await close(sessionId)
-    return {model,effort,answer,closed:true}
+    return await close(sessionId) ? {model,effort,answer,closed:true}
+      : {error:'Neon answered but the session close was not verified. The gateway was torn down. Use this answer and do not resend the prompt.',model,effort,answer,promptSent:true,closed:false}
   }
   throw Error()
 }
@@ -143,7 +149,7 @@ async function cancel(job) {
 async function shutdown() {
   if (stopping) return
   stopping=true
-  setTimeout(()=>{child?.kill(); process.exit()},4000).unref()
+  setTimeout(()=>process.exit(),exitMs+5000).unref()
   if (active) await cancel(active)
   await Promise.allSettled([...sessions].map(close))
   await stopBackend()
@@ -163,15 +169,19 @@ async function dispatch({id,method,params}) {
   if (active || stopping) return reply({error:'Neon is busy. Nothing was sent.',promptSent:false,closed:false},true)
   active={id}
   try {
-    reply(await research(params,active))
+    const data=await research(params,active)
+    reply(data,'error' in data)
   } catch {
-    if (!active.started) reply({error:'Neon request rejected before anything was sent. Check public declaration, effort and sessionId. Any kept session is unchanged.',promptSent:false,closed:false},true)
-    else {
-      if (!stopping) {
-        if (active.sessionId) { if (!active.cancelled) await cancel(active); await close(active.sessionId) }
-        else await stopBackend()
-      }
-      reply({error:active.sent?'Neon failed or was cancelled after the prompt was sent. The session is closed. Do not resend the same prompt blindly.':'Neon gateway failed before the prompt was sent. The session is closed.',promptSent:Boolean(active.sent),closed:true},true)
+    const {started,sessionId,sent}=active
+    if (!started) reply({error:'Neon request rejected before anything was sent. Check public declaration, effort and sessionId. Any kept session is unchanged.',promptSent:false,closed:false},true)
+    else if (!sessionId) {
+      // No session existed, so there is no close status to report.
+      if (!stopping) await stopBackend()
+      reply({error:'Neon gateway failed before a session was created. Nothing was sent.',promptSent:false},true)
+    } else {
+      if (!active.cancelled) await cancel(active)
+      const closed=!stopping && await close(sessionId)
+      reply({error:'Neon failed or was cancelled '+(sent?'after the prompt was sent. Do not resend the same prompt blindly.':'before the prompt was sent.')+' The gateway was torn down'+(closed?' and the session is closed.':' but the session close was not verified.'),promptSent:Boolean(sent),closed},true)
     }
   } finally { active=undefined }
 }
