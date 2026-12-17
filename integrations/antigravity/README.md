@@ -1,44 +1,51 @@
-# Antigravity worker for ACP Gateway (railyard-neon)
+# Antigravity MCP server
 
-This directory installs ACP Gateway 1.9.0 with an isolated Antigravity CLI worker for public, non-confidential prompts. It registers as the MCP server `railyard-neon`.
+This directory installs the MCP server `antigravity`. It gives Codex access to the models of the Google Antigravity CLI for public, non-confidential prompts. The server runs ACP Gateway 1.9.0 in an isolated container and the signed Antigravity CLI in a macOS sandbox.
 
 The Gateway source stays at upstream commit `9669951151ae9650731e2c1d23e94104056f6e2d` with its bundled npm dependencies unchanged. Nothing here modifies upstream source, the Antigravity client or its configuration, and no package install scripts run.
 
 ## How it runs
 
-`serve.mjs` is the MCP stdio adapter. It starts the sibling `launch` script with only `HOME` and a minimal `PATH`. `launch` runs `backend.py`, which starts two processes and relays messages between them.
+`serve.mjs` is the MCP stdio adapter. On the first request that needs the provider, it starts the sibling `launch` script with only `HOME` and a minimal `PATH`. `launch` runs `backend.py`, which starts two processes and relays messages between them over one ACP connection.
 
 - **Controller.** The unmodified Gateway runs in an Apple container VM with no network interfaces besides loopback, no DNS and a read-only root. The release, the files in `vm/` and an empty work directory are mounted read-only.
 - **Worker.** The signed `agy acp --sandbox` runs under the macOS sandbox profile in `official.sb`, with disposable app data, tools denied and Swarm off. Outbound TLS goes through a local proxy that allows only the Google endpoints listed in `backend.py`.
 
-`backend.py` allows only the expected MCP and ACP methods, requires a read-only session in the empty work directory and stops if the worker reports a tool call. Before each run it rechecks the worker, kernel and container image digests against `pins.json`.
+One launcher, one container and one worker serve every session of an MCP connection. To keep the Gateway's connection to the worker open between requests, the adapter holds one read-only session that is never prompted. It stops the launcher 45 seconds after the last session closes, or when Codex closes the connection.
 
-When its input ends, `backend.py` closes the input of both processes and gives them 12 seconds together to exit before stopping them. It exits with status 0 only when both exited on their own with status 0. Any other outcome is a nonzero exit, which the adapter reports as an unverified close.
+`backend.py` allows only the expected MCP and ACP methods and read-only sessions in the empty work directory. It stops if the worker reports a tool call. For each open session it records the `model` and `thought_level` choices the worker advertised for that session, and forwards a settings change only when it names one of them. Mode and other settings stay unchanged. Prompts must name an open session, and worker updates for a session that is not open are dropped. Before starting, it rechecks the worker, kernel and container image digests against `pins.json`.
+
+When its input ends, `backend.py` closes the input of both processes and gives them 12 seconds together to exit before stopping them. It exits with status 0 only when both exited on their own with status 0.
 
 ## Use from Codex
 
-The server has two tools.
+The server has three tools.
 
-- `neon_research` sends one self-contained public prompt to `gemini-4-neon` and waits for the answer. It requires `prompt`, `effort` and `public: true`. Effort is one of `low`, `medium`, `high` or `xhigh`.
-- `neon_close` closes a session that was kept open.
+- `list_models` returns `defaultModel`, every model the provider offers as `models: [{id, name}]`, and the selected `model` with its current `effort` and available `efforts`. Pass `model` to see the efforts of a different model. It sends no prompt.
+- `research` sends one self-contained public prompt and waits for the answer. It requires `prompt`, `model` and `public: true`, plus `effort` when that model offers efforts. Use IDs and efforts returned by `list_models`.
+- `close_session` closes a session that was kept open.
 
 Send only content you are allowed to share publicly. Never include credentials, private code, workspace files or conversation context.
 
-By default one call is the whole job. The server opens a session, sends the prompt, returns the answer and closes the session.
+By default one `research` call is the whole job. The server opens a session, applies the model and effort, sends the prompt, returns the answer and closes that session.
 
 ```json
-{"prompt": "Summarize the main changes in the public Python 3.13 release notes in five bullet points.", "effort": "medium", "public": true}
+{"prompt": "Summarize the main changes in the public Python 3.13 release notes in five bullet points.", "model": "gemini-4-neon", "effort": "medium", "public": true}
 ```
 
 ```json
 {"model": "gemini-4-neon", "effort": "medium", "answer": "...", "closed": true}
 ```
 
-For follow-up questions, pass `keepSession: true` on the first call. The result then includes `sessionId`, `closed: false` and `idleExpirySeconds: 45`. Pass that `sessionId` with each follow-up on the same MCP connection. Sessions do not carry over to a new connection or a restarted server, and only one session can be open at a time. Call `neon_close` with the `sessionId` when you are done. If no request arrives within 45 seconds after a response, the server closes the session itself and rejects its ID afterwards.
+`closed: true` means the Gateway acknowledged closing exactly that session. Closing one session never affects other sessions or stops the container.
 
-Every result carries the same fields twice, as `structuredContent` and as JSON text in `content`. Clients that read only one of them get the same data.
+For follow-up questions, pass `keepSession: true` on the first call. The result then includes `sessionId` and `closed: false`. Pass that `sessionId` with each follow-up on the same MCP connection, and the session keeps its model and effort. Sessions do not carry over to a new connection or a restarted server. Call `close_session` with the `sessionId` when you are done. If no request arrives within 45 seconds after a response, the server closes the session itself and rejects its ID afterwards.
 
-Errors set `isError` and report `promptSent` and, once a session exists, `closed`. When `promptSent` is true, do not retry the same prompt automatically, because the model may already have processed it. When an error includes `answer`, use that answer. A busy error means another call is running on the same connection and nothing was sent.
+Requests can run at the same time. Each one uses its own session with its own model and effort, and a session handles one request at a time. The adapter sets no fixed limit on concurrent sessions. Provider quota and the Mac's resources are the practical limits.
+
+The server never substitutes a model or effort. If the requested model or effort is not offered for the session, the request fails before anything is sent. Every result carries the same fields twice, as `structuredContent` and as JSON text in `content`.
+
+Errors set `isError` and report `promptSent` and, once a session exists, `closed`. A missing or incomplete answer is always reported as an error. When `promptSent` is true, do not retry the same prompt automatically, because the model may already have processed it. When an error includes `answer`, use that answer.
 
 ## Requirements
 
@@ -77,10 +84,10 @@ python3 integrations/antigravity/install.py --npm-tarball "/path/to/acp-gateway-
 
 `--kernel` accepts either the pinned `vmlinux` or the kernel archive that Apple container 1.7.1 recommends. That archive is `kata-static-4.3.1-arm64.tar.zst` from the [Kata Containers 4.3.1 release](https://github.com/kata-containers/kata-containers/releases/tag/4.3.1). Check either file with `shasum -a 256` against `kernel.sha256` or `kernel.archive_sha256` in `pins.json`.
 
-The installer builds into a temporary directory inside the prefix and moves it to `versions/<id>` only after every check passes. It then points `current` at the new version. The default prefix is `~/.local/share/railyard-neon`. Use `--prefix "DIR"` for a separate staging install.
+The installer builds into a temporary directory inside the prefix and moves it to `versions/<id>` only after every check passes. It then points `current` at the new version. The default prefix is `~/.local/share/antigravity-mcp`. Use `--prefix "DIR"` for a separate staging install.
 
 ```text
-~/.local/share/railyard-neon/
+~/.local/share/antigravity-mcp/
   current -> versions/1.9.0-9669951-<fork commit>
   versions/1.9.0-9669951-<fork commit>/
     install.json   source revisions and resolved tool paths
@@ -94,12 +101,32 @@ The installer builds into a temporary directory inside the prefix and moves it t
 The installer prints the registration command and changes no Codex configuration unless you pass `--register`.
 
 ```sh
-codex mcp add railyard-neon -- "/path/to/node24" "$HOME/.local/share/railyard-neon/current/serve.mjs"
+codex mcp add antigravity -- "/path/to/node24" "$HOME/.local/share/antigravity-mcp/current/serve.mjs"
 ```
 
-With `--register`, the installer first checks that `railyard-neon` is not registered yet and stops before installing if it is. It runs the command after the new version passes every check and switches `current` only if registration succeeds. To replace an existing registration, run `codex mcp remove railyard-neon` first. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
+With `--register`, the installer checks the existing `antigravity` registration before installing. If it already runs this command, the installer leaves it as it is. If it runs anything else, the installer stops without changing it. Otherwise it registers the server after the new version passes every check and switches `current` only if registration succeeds. It never changes other server names. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
 
 Restart Codex after adding, changing or removing the registration so it picks up the change.
+
+## Verify
+
+Check the registration, then list the tools without starting the provider.
+
+```sh
+codex mcp get antigravity
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"check","version":"0"}}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | "/path/to/node24" "$HOME/.local/share/antigravity-mcp/current/serve.mjs"
+```
+
+The reply should list `list_models`, `research` and `close_session`. Then call `list_models` from Codex to confirm that the container and the signed-in worker start and report the provider's models.
+
+## Move from railyard-neon
+
+Earlier versions installed the same integration as `railyard-neon` under `~/.local/share/railyard-neon`. The installer leaves that registration and directory in place and prints a reminder when `--register` finds it. Once `antigravity` works, remove the old ones.
+
+```sh
+codex mcp remove railyard-neon
+rm -rf "$HOME/.local/share/railyard-neon"
+```
 
 ## Upgrade
 
@@ -110,7 +137,7 @@ Commit the new integration revision in the fork, then run the installer again. E
 List the installed versions and point `current` at an earlier one.
 
 ```sh
-cd "$HOME/.local/share/railyard-neon"
+cd "$HOME/.local/share/antigravity-mcp"
 ls versions
 previous="1.9.0-9669951-0123456789ab"   # replace with a name listed above
 ln -sfn "versions/$previous" current
@@ -121,8 +148,8 @@ Remove old version directories by hand when you no longer need them.
 ## Uninstall
 
 ```sh
-codex mcp remove railyard-neon
-rm -rf "$HOME/.local/share/railyard-neon"
+codex mcp remove antigravity
+rm -rf "$HOME/.local/share/antigravity-mcp"
 ```
 
 Restart Codex afterwards. Remove the pinned image with `container image delete` if nothing else uses it.
@@ -136,7 +163,7 @@ python3 -m unittest discover -s integrations/antigravity/test -p '*_test.py'
 node --test integrations/antigravity/test/*.test.mjs
 ```
 
-The Python tests cover the installer and the launcher's exit status when its input ends. The launcher tests replace `official.sb` with a permissive profile so the stand-in worker can start, so they do not test the sandbox itself. The Node tests cover the MCP adapter against a mock Gateway. Run them with Node 24.
+The Python tests cover the installer, the launcher's exit status and the backend's settings checks across several sessions. The launcher and backend tests replace `official.sb` with a permissive profile so the stand-in worker can start, so they do not test the sandbox itself. The Node tests cover the MCP adapter against a mock Gateway. Run them with Node 24.
 
 ## Limitations
 

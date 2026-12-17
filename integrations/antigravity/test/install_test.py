@@ -265,6 +265,156 @@ esac
         self.assertNotEqual(code, 0, err)
 
 
+WORKER = r"""
+import json, sys
+MODELS = {'model-a': ['low', 'medium', 'high', 'xhigh'], 'model-b': ['low', 'high']}
+GROUPED, LOG = @ARGS@
+sessions, n = {}, 0
+def out(v): sys.stdout.write(json.dumps(v) + '\n'); sys.stdout.flush()
+def config(sid):
+    model, effort = sessions[sid]
+    models = [{'value': k, 'name': k.upper()} for k in MODELS]
+    return [{'id': 'mode', 'type': 'select', 'currentValue': 'default', 'options': [{'value': 'default', 'name': 'Default'}, {'value': 'yolo', 'name': 'Yolo'}]},
+            {'id': 'model', 'type': 'select', 'currentValue': model, 'options': [{'group': 'g', 'name': 'G', 'options': models}] if GROUPED else models},
+            {'id': 'thought_level', 'type': 'select', 'currentValue': effort, 'options': [{'value': e, 'name': e} for e in MODELS[model]]}]
+for line in sys.stdin:
+    v = json.loads(line)
+    open(LOG, 'a').write(line)
+    m, p = v.get('method'), v.get('params', {})
+    if m == 'session/new':
+        n += 1
+        sid = f's{n}'
+        sessions[sid] = ['model-a', 'high']
+        out({'jsonrpc': '2.0', 'id': v['id'], 'result': {'sessionId': sid, 'configOptions': config(sid)}})
+        for target in (sid, 'ghost'):
+            out({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'sessionId': target, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': target}}}})
+    elif m == 'session/set_config_option':
+        state = sessions[p['sessionId']]
+        if p['configId'] == 'model':
+            state[0] = p['value']
+            state[1] = state[1] if state[1] in MODELS[state[0]] else MODELS[state[0]][0]
+        else:
+            state[1] = p['value']
+        out({'jsonrpc': '2.0', 'id': v['id'], 'result': {'configOptions': config(p['sessionId'])}})
+    elif m == 'session/close':
+        sessions.pop(p['sessionId'])
+        out({'jsonrpc': '2.0', 'id': v['id'], 'result': {}})
+    elif 'id' in v and m:
+        out({'jsonrpc': '2.0', 'id': v['id'], 'result': {'stopReason': 'end_turn'} if m == 'session/prompt' else {}})
+"""
+
+CONTROLLER = r"""
+import json, sys
+if sys.argv[1] == 'image':
+    print(json.dumps([{'id': 'abc'}])); sys.exit()
+STEPS, LOG = @ARGS@
+def recv(want):
+    for line in sys.stdin:
+        v = json.loads(line).get('acp')
+        open(LOG, 'a').write(json.dumps(v) + '\n')
+        if v and v.get('id') == want and 'method' not in v:
+            return v
+    sys.exit(3)
+for i, (method, params) in enumerate(STEPS, 1):
+    sys.stdout.write(json.dumps({'acp': {'jsonrpc': '2.0', 'id': i, 'method': method, 'params': params}}) + '\n'); sys.stdout.flush()
+    recv(i)
+"""
+
+NEW = ('session/new', {'cwd': '/public', 'mcpServers': []})
+
+
+def setting(sid, config_id, value):
+    return ('session/set_config_option', {'sessionId': sid, 'configId': config_id, 'value': value})
+
+
+class ConfigPolicyTest(unittest.TestCase):
+    """The real launch and backend relay ACP between stand-ins for the Gateway controller and the agy worker."""
+
+    def relay(self, *steps, grouped=False):
+        t = Path(tempfile.mkdtemp(prefix='antigravity-policy-'))
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        v = t / 'version'
+        (v / 'vm').mkdir(parents=True)
+        shutil.copy(SRC / 'backend.py', v)
+        (v / 'official.sb').write_text('(version 1)\n(allow default)\n')  # the real profile only runs the signed agy
+        (v / 'launch').write_text((SRC / 'launch.in').read_text().replace('@PYTHON@', shlex.quote(sys.executable)))
+        (v / 'launch').chmod(0o700)
+        (v / 'vmlinux').write_bytes(b'kernel')
+        agy, container = t / 'agy', t / 'container'
+        for path, body, args in ((agy, WORKER, (grouped, str(t / 'worker.log'))), (container, CONTROLLER, (list(steps), str(t / 'controller.log')))):
+            path.write_text(f'#!{sys.executable}\n' + body.replace('@ARGS@', repr(args)))
+            path.chmod(0o755)
+        pins = json.loads((SRC / 'pins.json').read_text())
+        pins['agy']['sha256'] = install.sha256(agy)
+        pins['kernel']['sha256'] = hashlib.sha256(b'kernel').hexdigest()
+        pins['container']['image_id'] = 'abc'
+        (v / 'pins.json').write_text(json.dumps(pins))
+        (v / 'install.json').write_text(json.dumps({'agy': str(agy), 'container': str(container)}))
+        p = sp.Popen([str(v / 'launch')], stdin=sp.PIPE, stdout=sp.DEVNULL, stderr=sp.PIPE, env={'HOME': str(t)})
+        try:
+            p.wait(timeout=60)
+        finally:
+            p.stdin.close()
+            err = p.stderr.read()
+            p.stderr.close()
+        logs = [[json.loads(x) for x in (t / f).read_text().splitlines()] if (t / f).exists() else [] for f in ('worker.log', 'controller.log')]
+        return p.returncode, err, *logs
+
+    def sent(self, worker_log):
+        return [(x.get('method'), {k: x['params'][k] for k in ('sessionId', 'configId', 'value') if k in x['params']}) for x in worker_log]
+
+    def test_model_switch_then_effort_from_new_model(self):
+        for grouped in (False, True):
+            with self.subTest(grouped=grouped):
+                code, err, worker, controller = self.relay(
+                    NEW, setting('s1', 'model', 'model-b'), setting('s1', 'thought_level', 'low'),
+                    ('session/prompt', {'sessionId': 's1', 'prompt': [{'type': 'text', 'text': 'hi'}]}), ('session/close', {'sessionId': 's1'}), grouped=grouped)
+                self.assertEqual(code, 0, err)
+                self.assertIn(('session/set_config_option', {'sessionId': 's1', 'configId': 'model', 'value': 'model-b'}), self.sent(worker))
+                self.assertIn(('session/set_config_option', {'sessionId': 's1', 'configId': 'thought_level', 'value': 'low'}), self.sent(worker))
+                updates = [x['params']['sessionId'] for x in controller if x.get('method') == 'session/update']
+                self.assertEqual(updates, ['s1'], 'update for a session that is not open was dropped')
+
+    def assertRejected(self, *steps, last):
+        code, err, worker, _ = self.relay(*steps)
+        self.assertNotEqual(code, 0, err)
+        method, params = last
+        self.assertNotIn((method, {k: params[k] for k in ('sessionId', 'configId', 'value') if k in params}), self.sent(worker))
+
+    def test_effort_not_offered_by_new_model_is_rejected(self):
+        bad = setting('s1', 'thought_level', 'xhigh')
+        self.assertRejected(NEW, setting('s1', 'model', 'model-b'), bad, last=bad)
+
+    def test_unadvertised_model_is_rejected(self):
+        bad = setting('s1', 'model', 'model-z')
+        self.assertRejected(NEW, bad, last=bad)
+
+    def test_mode_change_is_rejected(self):
+        bad = setting('s1', 'mode', 'yolo')
+        self.assertRejected(NEW, bad, last=bad)
+
+    def test_extra_fields_are_rejected(self):
+        bad = ('session/set_config_option', {'sessionId': 's1', 'configId': 'model', 'value': 'model-b', 'extra': 1})
+        code, err, worker, _ = self.relay(NEW, bad)
+        self.assertNotEqual(code, 0, err)
+        self.assertEqual([m for m, _ in self.sent(worker)], ['session/new'])
+
+    def test_settings_are_per_session(self):
+        # s1 switches to model-b, so xhigh is no longer offered there, while s2 still offers it.
+        code, err, worker, _ = self.relay(NEW, NEW, setting('s1', 'model', 'model-b'), setting('s2', 'thought_level', 'xhigh'))
+        self.assertEqual(code, 0, err)
+        bad = setting('s1', 'thought_level', 'xhigh')
+        self.assertRejected(NEW, NEW, setting('s1', 'model', 'model-b'), bad, last=bad)
+
+    def test_unknown_or_closed_session_is_rejected(self):
+        bad = setting('s2', 'model', 'model-b')
+        self.assertRejected(NEW, bad, last=bad)
+        bad = setting('s1', 'model', 'model-b')
+        self.assertRejected(NEW, ('session/close', {'sessionId': 's1'}), bad, last=bad)
+        prompt = ('session/prompt', {'sessionId': 's1', 'prompt': []})
+        self.assertRejected(NEW, ('session/close', {'sessionId': 's1'}), prompt, last=prompt)
+
+
 class TrackedFilesTest(unittest.TestCase):
     def test_no_local_paths_or_inline_pins(self):
         for p in SRC.rglob('*'):
