@@ -71,8 +71,9 @@ class InstallerTest(unittest.TestCase):
 esac
 ''')
         self.codex_log = t / 'codex.log'
-        self.codex_get = 1
-        script(bin_ / 'codex', f'[ "$2" = get ] && {{ cat "{t}/get-output" 2>/dev/null; exit $(cat "{t}/get-status"); }}; printf "%s\\n" "$@" > "{self.codex_log}"\n')
+        self.codex_list = 0
+        (t / 'list-output').write_text('[]')
+        script(bin_ / 'codex', f'[ "$2" = list ] && {{ cat "{t}/list-output"; exit $(cat "{t}/list-status"); }}; printf "%s\\n" "$@" > "{self.codex_log}"\n')
         self.state = state
         pins = json.loads(json.dumps(install.PINS))
         pins['gateway'].update(commit=commit, tree=tree, files=count, manifest_sha256=digest)
@@ -89,7 +90,7 @@ esac
         self.pins = pins
 
     def run_install(self, *extra, kernel=None):
-        (self.tmp / 'get-status').write_text(str(self.codex_get))
+        (self.tmp / 'list-status').write_text(str(self.codex_list))
         argv = ['--prefix', str(self.prefix), '--npm-tarball', str(self.tgz), '--kernel', str(kernel or self.kernel), '--agy', str(self.agy), *extra]
         out = io.StringIO()
         with redirect_stdout(out):
@@ -143,17 +144,33 @@ esac
         self.run_install()
         first = self.current()
         git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
-        self.codex_get = 0
-        (self.tmp / 'get-output').write_text(json.dumps({'transport': {'command': '/other/node', 'args': ['other.mjs']}}))
+        (self.tmp / 'list-output').write_text(json.dumps([{'name': 'antigravity', 'transport': {'command': '/other/node', 'args': ['other.mjs']}}]))
         with self.assertRaises(SystemExit):
             self.run_install('--register')
         self.assertFalse(self.codex_log.exists())
         self.assertEqual(self.current(), first)
 
+    def test_unreadable_registrations_change_nothing(self):
+        self.run_install()
+        first = self.current()
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
+        for status, output in ((1, '[{"name": "antigravity"'), (0, 'not json'), (0, '{"name": "antigravity"}')):
+            with self.subTest(status=status, output=output):
+                self.codex_list = status
+                (self.tmp / 'list-output').write_text(output)
+                with self.assertRaises(SystemExit):
+                    self.run_install('--register')
+                self.assertFalse(self.codex_log.exists(), 'no add or remove')
+                self.assertEqual(self.current(), first)
+                self.assertEqual([p.name for p in (self.prefix / 'versions').iterdir()], [first.split('/')[1]])
+
+    def test_legacy_registration_hint(self):
+        (self.tmp / 'list-output').write_text(json.dumps([{'name': 'railyard-neon', 'transport': {'command': 'node', 'args': []}}]))
+        self.assertIn('codex mcp remove railyard-neon', self.run_install('--register'))
+
     def test_matching_registration_is_kept(self):
-        self.codex_get = 0
         node = os.path.realpath(self.tmp / 'bin/node')
-        (self.tmp / 'get-output').write_text(json.dumps({'transport': {'command': node, 'args': [f'{self.prefix}/current/serve.mjs']}}))
+        (self.tmp / 'list-output').write_text(json.dumps([{'name': 'antigravity', 'transport': {'command': node, 'args': [f'{self.prefix}/current/serve.mjs']}}]))
         self.run_install('--register')
         self.assertFalse(self.codex_log.exists(), 'no second codex mcp add')
         self.assertTrue((self.prefix / 'current').exists())
@@ -162,12 +179,12 @@ esac
         self.run_install()
         first = self.current()
         git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
-        script(self.tmp / 'bin/codex', '[ "$2" = get ] && exit 1; exit 3\n')
+        script(self.tmp / 'bin/codex', '[ "$2" = list ] && {{ echo "[]"; exit 0; }}; exit 3\n'.replace('{{', '{').replace('}}', '}'))
         with self.assertRaises(SystemExit):
             self.run_install('--register')
         self.assertEqual(self.current(), first)
         self.assertEqual(sorted(p.name for p in (self.prefix / 'versions').iterdir()), [first.split('/')[1]])
-        script(self.tmp / 'bin/codex', f'[ "$2" = get ] && exit 1; printf "%s\\n" "$@" > "{self.codex_log}"\n')
+        script(self.tmp / 'bin/codex', f'[ "$2" = list ] && {{ echo "[]"; exit 0; }}; printf "%s\\n" "$@" > "{self.codex_log}"\n')
         self.run_install('--register')  # a retry after fixing Codex installs and registers
         self.assertNotEqual(self.current(), first)
         self.assertTrue(self.codex_log.exists())
@@ -179,7 +196,7 @@ esac
         shutil.copy(self.agy, cask / 'antigravity')
         script(cask / '.homebrew-command-wrappers/agy', 'exec antigravity "$@"\n')
         argv = ['--prefix', str(self.prefix), '--npm-tarball', str(self.tgz), '--kernel', str(self.kernel), '--agy', str(cask / '.homebrew-command-wrappers/agy')]
-        (self.tmp / 'get-status').write_text('1')
+        (self.tmp / 'list-status').write_text('0')
         with redirect_stdout(io.StringIO()):
             install.main(argv, source=str(self.repo))
         info = json.loads((self.prefix / 'current/install.json').read_text())

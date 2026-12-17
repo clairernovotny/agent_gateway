@@ -104,7 +104,7 @@ The installer prints the registration command and changes no Codex configuration
 codex mcp add antigravity -- "/path/to/node24" "$HOME/.local/share/antigravity-mcp/current/serve.mjs"
 ```
 
-With `--register`, the installer checks the existing `antigravity` registration before installing. If it already runs this command, the installer leaves it as it is. If it runs anything else, the installer stops without changing it, and you replace it as described in [Recover from a moved Node or Antigravity](#recover-from-a-moved-node-or-antigravity). Otherwise it registers the server after the new version passes every check and switches `current` only if registration succeeds. It never changes other server names. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
+With `--register`, the installer reads the Codex MCP server list before changing anything and stops if it cannot read it. It then checks the existing `antigravity` registration. If it already runs this command, the installer leaves it as it is. If it runs anything else, the installer stops without changing it, and you replace it as described in [Recover from a moved Node or Antigravity](#recover-from-a-moved-node-or-antigravity). Otherwise it registers the server after the new version passes every check and switches `current` only if registration succeeds. It never changes other server names. The registration points at `current`, so upgrades and rollbacks take effect without registering again.
 
 Restart Codex after adding, changing or removing the registration so it picks up the change.
 
@@ -130,16 +130,25 @@ rm -rf "$HOME/.local/share/railyard-neon"
 
 ## Recover from a moved Node or Antigravity
 
-The installer records real paths, and the registration stores the Node path itself. After Node or Antigravity moves, Codex cannot start the server until both are updated. The installer will not rebuild a version directory that already exists, so remove the current one first when the fork checkout is still at the same commit.
+The installer records real paths, and the registration stores the Node path itself. After Node or Antigravity moves, Codex cannot start the server until both are updated. The installer will not rebuild a version directory that already exists. When the fork checkout is still at the commit of an installed version, move that one version aside first. Run these commands from the root of the fork checkout.
 
 ```sh
-codex mcp remove antigravity
 prefix="$HOME/.local/share/antigravity-mcp"
-rm -rf "$prefix/versions/$(basename "$(readlink "$prefix/current")")"
-python3 integrations/antigravity/install.py --node "/path/to/node24" --agy "/path/to/agy" --register
+ls -l "$prefix/current"
+ls "$prefix/versions"
+version="1.9.0-9669951-0123456789ab"   # replace with the version to rebuild, from the listing above
+if [ -n "$version" ] && [ -d "$prefix/versions/$version" ] && [ ! -e "$prefix/versions/$version.backup" ]; then
+  mv -n "$prefix/versions/$version" "$prefix/versions/$version.backup" &&
+  codex mcp remove antigravity &&
+  python3 integrations/antigravity/install.py --node "/path/to/node24" --agy "/path/to/agy" --register
+else
+  echo "Version not found or backup already exists. Nothing was changed."
+fi
 ```
 
-Then restart Codex. Until the reinstall succeeds, `current` points at the removed directory. Roll back to another version if the reinstall cannot finish.
+Restart Codex after the install succeeds. Other versions are left untouched. Delete the backup directory by hand once the server works again.
+
+If the install fails, move the backup back with `mv -n "$prefix/versions/$version.backup" "$prefix/versions/$version"`. The server then stays unregistered until an install with `--register` succeeds.
 
 ## Upgrade
 
@@ -153,7 +162,7 @@ List the installed versions and point `current` at an earlier one.
 cd "$HOME/.local/share/antigravity-mcp"
 ls versions
 previous="1.9.0-9669951-0123456789ab"   # replace with a name listed above
-ln -sfn "versions/$previous" current
+[ -n "$previous" ] && [ -d "versions/$previous" ] && ln -sfn "versions/$previous" current
 ```
 
 Remove old version directories by hand when you no longer need them.

@@ -178,7 +178,8 @@ def main(argv=None, source=None):
     tools = resolve_tools(args)
     prefix = args.prefix.expanduser().absolute()
     serve = str(prefix / 'current' / 'serve.mjs')
-    existing = registration(NAME) if args.register else None
+    servers = registrations() if args.register else {}
+    existing = servers.get(NAME)
     if existing and existing != (tools['node'], [serve]):
         fail(f'{NAME} is already registered to another command, leaving it unchanged. Remove it first with: codex mcp remove {NAME}')
     versions = prefix / 'versions'
@@ -220,18 +221,20 @@ def main(argv=None, source=None):
     print(f'installed {target}\ncurrent -> versions/{version}')
     if not args.register:
         print('register with:\n  ' + shlex.join(cmd))
-    elif registration(LEGACY):
+    elif LEGACY in servers:
         print(f'{LEGACY} from an earlier version is still registered. Remove it with: codex mcp remove {LEGACY}')
     return 0
 
 
-def registration(name):
-    """(command, args) of an existing Codex MCP registration, or None."""
-    r = sp.run(['codex', 'mcp', 'get', name, '--json'], capture_output=True, text=True)
-    if r.returncode:
-        return None
-    t = json.loads(r.stdout).get('transport') or {}
-    return t.get('command'), t.get('args')
+def registrations():
+    """Map each registered Codex MCP server name to (command, args). Stops when the list cannot be read."""
+    r = sp.run(['codex', 'mcp', 'list', '--json'], capture_output=True, text=True)
+    try:
+        if r.returncode:
+            raise ValueError
+        return {s['name']: ((s.get('transport') or {}).get('command'), (s.get('transport') or {}).get('args')) for s in json.loads(r.stdout)}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        fail('could not read Codex MCP registrations, nothing was changed')
 
 
 if __name__ == '__main__':
