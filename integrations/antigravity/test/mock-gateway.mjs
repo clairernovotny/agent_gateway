@@ -21,7 +21,7 @@ for await (const line of createInterface({input:process.stdin})) {
       if (s.closeFails || !mine()) { data={ok:false}; break }
       open=false
       // Same payload as the real gateway's session close.
-      data={ok:true,closed:s.wrongReceipt?'other':sid}
+      data=s.noOk?{closed:sid}:{ok:true,closed:s.wrongReceipt?'other':sid}
       break
     case 'session_open':
       if (s.openFails) { data={ok:false}; break }
@@ -41,8 +41,12 @@ for await (const line of createInterface({input:process.stdin})) {
     case 'cancel': cancelled=true; break
     case 'wait':
       if (cancelled) data={tasks:[{taskId:a.taskIds[0],sessionId:sid,status:'cancelled'}]}
-      else if (s.hang || ++ticks%2===1) { await new Promise(r=>setTimeout(r,30)); data={reason:'heartbeat'} }
-      else data={tasks:[{taskId:a.taskIds[0],sessionId:s.wrongSession?'other':sid,status:'completed',outcome:{result:{text:'answer'+runs}}}]}
+      else if (s.hang || (!s.lateMs && ++ticks%2===1)) { await new Promise(r=>setTimeout(r,30)); data={reason:'heartbeat'} }
+      else {
+        // lateMs: the task completes while a cancel is already queued behind this wait.
+        if (s.lateMs) await new Promise(r=>setTimeout(r,s.lateMs))
+        data={tasks:[{taskId:a.taskIds[0],sessionId:s.wrongSession?'other':sid,status:'completed',outcome:{result:{text:'answer'+runs}}}]}
+      }
       break
   }
   const result=s.textOnly?{content:[{type:'text',text:JSON.stringify(data)}]}:{structuredContent:data}

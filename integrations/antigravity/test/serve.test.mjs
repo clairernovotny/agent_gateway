@@ -10,9 +10,12 @@ import { fileURLToPath } from 'node:url'
 const here=fileURLToPath(new URL('.',import.meta.url))
 
 // Installs serve.mjs beside a sibling ./launch that runs the mock gateway, as in the real layout.
-async function server(t,scenario={}) {
+async function server(t,scenario={},idleMs) {
   const dir=mkdtempSync(join(tmpdir(),'neon-adapter-'))
-  copyFileSync(join(here,'..','serve.mjs'),join(dir,'serve.mjs'))
+  const source=readFileSync(join(here,'..','serve.mjs'),'utf8')
+  assert.match(source,/const idleMs = 45000\n/)
+  // Only the test copy gets a short idle expiry.
+  writeFileSync(join(dir,'serve.mjs'),idleMs?source.replace('const idleMs = 45000','const idleMs = '+idleMs):source)
   writeFileSync(join(dir,'launch'),'#!/bin/sh\nexec "'+process.execPath+'" "'+join(here,'mock-gateway.mjs')+'" "'+dir+'"\n')
   chmodSync(join(dir,'launch'),0o755)
   const set=s=>writeFileSync(join(dir,'scenario.json'),JSON.stringify(s))
@@ -67,7 +70,7 @@ test('text-only gateway replies work and close waits for slow launcher cleanup',
 
 test('an unverified close is an error that keeps the answer and never replays the prompt',async t=>{
   const s=await server(t)
-  for (const scenario of [{closeFails:true},{wrongReceipt:true},{exitCode:1}]) {
+  for (const scenario of [{closeFails:true},{wrongReceipt:true},{noOk:true},{exitCode:1}]) {
     s.set(scenario)
     const result=await s.ask({})
     rejected(result,true,false)
@@ -75,7 +78,7 @@ test('an unverified close is an error that keeps the answer and never replays th
     assert.deepEqual(rest,{model:'gemini-4-neon',effort:'medium',answer:'answer1',promptSent:true,closed:false})
   }
   // Each launcher was still torn down gracefully and each prompt ran exactly once.
-  assert.deepEqual([s.count('run:hello'),s.count('session'),s.count('cleanup')],[3,3,3])
+  assert.deepEqual([s.count('run:hello'),s.count('session'),s.count('cleanup')],[4,4,4])
   s.set({})
   const {sessionId}=fields(await s.ask({keepSession:true,prompt:'kept'}))
   s.set({wrongReceipt:true})
@@ -83,14 +86,14 @@ test('an unverified close is an error that keeps the answer and never replays th
   rejected(closing,false,false)
   assert.equal(fields(closing).sessionId,sessionId)
   rejected(await s.close(sessionId),false,false)
-  assert.deepEqual([s.count('run:kept'),s.count('session'),s.count('cleanup')],[1,4,4])
+  assert.deepEqual([s.count('run:kept'),s.count('session'),s.count('cleanup')],[1,5,5])
 })
 
 test('keepSession returns a structured ID for follow-up until explicit close',async t=>{
   const s=await server(t)
   const first=fields(await s.ask({keepSession:true}))
   assert.match(first.sessionId,/^sid-/)
-  assert.deepEqual(first,{sessionId:first.sessionId,model:'gemini-4-neon',effort:'medium',answer:'answer1',closed:false})
+  assert.deepEqual(first,{sessionId:first.sessionId,model:'gemini-4-neon',effort:'medium',answer:'answer1',closed:false,idleExpirySeconds:45})
   rejected(await s.ask({}),false,false)
   rejected(await s.ask({keepSession:true}),false,false)
   const followUp=fields(await s.ask({sessionId:first.sessionId,prompt:'more',effort:'high'}))
@@ -162,6 +165,40 @@ test('wrong-session results and a crashed gateway fail closed without a repeat p
   s.set({})
   assert.equal(fields(await s.ask({prompt:'ok'})).answer,'answer1')
   assert.deepEqual([s.count('run:once'),s.count('run:crash'),s.count('initialize')],[1,1,3])
+})
+
+test('a kept session expires when idle and rejected requests do not postpone it',async t=>{
+  const s=await server(t,{},600)
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+  const {sessionId,idleExpirySeconds}=fields(await s.ask({keepSession:true}))
+  assert.equal(idleExpirySeconds,0.6)
+  await sleep(350)
+  // A valid follow-up restarts the clock from its reply.
+  assert.equal(fields(await s.ask({sessionId})).answer,'answer2')
+  await sleep(350)
+  assert.equal(s.count('session'),0)
+  // Wrong IDs and rejected requests leave the running clock alone.
+  rejected(await s.ask({sessionId:'foreign'}),false,false)
+  rejected(await s.ask({sessionId,effort:'auto'}),false,false)
+  await sleep(500)
+  assert.deepEqual([s.count('session'),s.count('cleanup')],[1,1])
+  // The stale ID is not revived, and nothing reaches a gateway.
+  rejected(await s.ask({sessionId}),false,false)
+  rejected(await s.close(sessionId),false,false)
+  assert.deepEqual([s.count('initialize'),s.count('run:hello')],[1,2])
+  assert.equal(fields(await s.ask({})).closed,true)
+})
+
+test('cancellation racing a completed task closes the kept session',async t=>{
+  const s=await server(t,{lateMs:300})
+  const id=s.nextId()
+  s.write({id,method:'tools/call',params:{name:'neon_research',arguments:{effort:'low',public:true,prompt:'late',keepSession:true}}})
+  while (!s.count('wait')) await new Promise(r=>setTimeout(r,20))
+  s.write({method:'notifications/cancelled',params:{requestId:id}})
+  const reply=await s.raw()
+  assert.equal(reply.id,id)
+  rejected(reply.result,true,true)
+  assert.deepEqual([s.count('run:late'),s.count('session'),s.count('cleanup')],[1,1,1])
 })
 
 test('closing the connection closes a kept session',async t=>{
