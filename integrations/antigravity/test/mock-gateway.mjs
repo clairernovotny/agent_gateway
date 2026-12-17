@@ -24,6 +24,8 @@ async function handle({id,method,params}) {
   // stallInit: the gateway never finishes starting. holdClose: a worker session close is never answered.
   if (s.stallInit && method==='initialize') return log(method)
   if (s.holdClose && name==='session' && !st?.catalog) return log(name)
+  // stallConfig: a worker session's config call is never answered.
+  if (s.stallConfig && name==='config' && !st?.catalog) return log(name)
   let data={ok:false}
   switch (name) {
     case undefined: log(method); data={}; break
@@ -32,9 +34,12 @@ async function handle({id,method,params}) {
       const catalog=opened===0
       log(catalog?'session_open:catalog':a.pinned?'session_open:pinned':'session_open')
       if (s.openFails && !catalog) break
+      // holdOpen: the worker session is created only once the test releases it.
+      if (s.holdOpen && !catalog) while (!scenario().releaseOpen) await sleep(10)
       data={sessionId:'remote-'+ ++opened}
       const made={id:data.sessionId,catalog,pinned:a.pinned,last:Date.now(),model:s.models[0].value,effort:s.models[0].efforts[0],runs:0,ticks:0}
       made.whenCancelled=new Promise(resolve=>{ made.signal=resolve })
+      made.whenCloseAnswered=new Promise(resolve=>{ made.closeAnswered=resolve })
       sessions.set(made.id,made)
       break
     }
@@ -68,7 +73,15 @@ async function handle({id,method,params}) {
       st.task='task-'+st.id+'-'+ ++st.runs
       data={taskId:st.task}
       break
-    case 'cancel': log('cancel'); if (st) { st.cancelled=Boolean(st.task); st.signal(); data={ok:true} } break
+    case 'cancel':
+      log('cancel')
+      if (!st) break
+      st.cancelled=Boolean(st.task)
+      st.signal()
+      // cancelAfterClose: the cancel is acknowledged only after this session's close has been answered.
+      if (s.cancelAfterClose) await st.whenCloseAnswered
+      data={ok:true}
+      break
     case 'wait': {
       log('wait')
       if (!st) break
@@ -93,6 +106,7 @@ async function handle({id,method,params}) {
   }
   const result=s.textOnly?{content:[{type:'text',text:JSON.stringify(data)}]}:{structuredContent:data}
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}))
+  if (name==='session') st?.closeAnswered()
 }
 createInterface({input:process.stdin}).on('line',line=>{
   const msg=JSON.parse(line)

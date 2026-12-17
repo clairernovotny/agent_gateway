@@ -418,6 +418,44 @@ test('a worker close lost in the background fails the exit status even when the 
   assert.deepEqual([idle.count('session:catalog'),idle.count('cleanup')],[1,1])
 })
 
+test('a session close refused during shutdown fails the exit status even if it settles before the cancel',async t=>{
+  // EOF during a wait. The request's own close is answered before the cancel acknowledgement, so shutdown never sees it pending.
+  for (const [closeFails,status] of [[true,1],[false,0]]) {
+    const s=await server(t)
+    s.begin('research',{...s.base,prompt:'hang'})
+    await until(()=>s.count('run:hang'))
+    s.set({closeFails,cancelAfterClose:true})
+    assert.equal(await s.stop(),status)
+    // The catalog close succeeded and the launcher exited cleanly either way.
+    assert.deepEqual([s.count('cancel'),s.count('session'),s.count('session:catalog'),s.count('cleanup')],[1,1,1,1])
+  }
+})
+
+test('a session that opens after EOF is closed at once and never configured',async t=>{
+  for (const [closeFails,status] of [[false,0],[true,1]]) {
+    const s=await server(t,{holdOpen:true,stallConfig:true,closeFails})
+    s.begin('research',s.base)
+    await until(()=>s.count('session_open'))
+    s.process.stdin.end()
+    // Shutdown has begun before the gateway hands over the new session.
+    await sleep(100)
+    s.set({holdOpen:true,stallConfig:true,closeFails,releaseOpen:true})
+    assert.equal(await s.stop(),status)
+    assert.deepEqual([s.count('config'),s.count('run:hello'),s.count('session'),s.count('session:catalog'),s.count('cleanup')],[0,0,1,1,1])
+  }
+})
+
+test('an open still unanswered at shutdown fails the exit status within the control budget',async t=>{
+  const s=await server(t,{holdOpen:true},{controlMs:200})
+  s.begin('research',s.base)
+  await until(()=>s.count('session_open'))
+  const started=Date.now()
+  assert.equal(await s.stop(),1)
+  assert.ok(Date.now()-started<3000)
+  // The catalog close was acknowledged and the launcher exited cleanly, yet the lost open is reported.
+  assert.deepEqual([s.count('session'),s.count('session:catalog'),s.count('cleanup')],[0,1,1])
+})
+
 test('EOF and SIGTERM together run one shutdown',async t=>{
   const s=await server(t,{slowExitMs:300})
   await s.ask({keepSession:true})

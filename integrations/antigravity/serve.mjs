@@ -116,7 +116,12 @@ const within=p=>Promise.race([p,new Promise(resolve=>setTimeout(resolve,controlM
 function close(s) {
   drop(s)
   // The session is forgotten at once, so shutdown follows the pending receipt here instead.
-  const receipt=closeRemote(s.backend,s.remoteId).finally(()=>closing.delete(receipt))
+  const receipt=closeRemote(s.backend,s.remoteId).then(closed=>{
+    // A close that fails during shutdown may settle before shutdown looks at the pending ones.
+    if (!closed && stopping) dirty=true
+    closing.delete(receipt)
+    return closed
+  })
   closing.add(receipt)
   return receipt
 }
@@ -152,12 +157,15 @@ async function expire(s) {
 }
 async function open(job,kept) {
   const b=await ensure()
+  if (stopping || job.cancelled) throw Error()
   // A kept session is pinned so the gateway's own idle discard cannot end it before the advertised expiry. The adapter always closes it.
   const remoteId=(await call(b,'session_open',{...openArgs,...(kept && {pinned:true})})).sessionId
   if (!remoteId || typeof remoteId!=='string') throw Error()
   const s={id:randomUUID(),backend:b,remoteId,kept,job}
   sessions.set(s.id,s)
   job.session=s
+  // A session that arrives after shutdown or cancellation began is closed by the failure path without being configured.
+  if (stopping || job.cancelled) throw Error()
   return s
 }
 // Takes the per-session lock for a caller-supplied ID. Only a second call on the same session is refused.
@@ -272,11 +280,15 @@ async function cancel(job) {
 }
 // EOF, a signal and a broken pipe can all ask for shutdown. They share one run of it.
 let stopped
+let drained
 const shutdown=()=>stopped ??= stop()
 async function stop() {
   stopping=true
   setTimeout(()=>process.exit(1),3*controlMs+exitMs+1000).unref()
-  await Promise.allSettled([...jobs.values()].map(cancel))
+  // Each request closes its own session once cancelled. One still running after this, such as a pending open, is reported through the exit status.
+  const requests=jobs.size ? new Promise(resolve=>{ drained=resolve }) : true
+  void Promise.allSettled([...jobs.values()].map(cancel))
+  if (!await within(requests)) dirty=true
   for (const s of [...sessions.values()]) void close(s)
   // Includes closes that were already in flight when shutdown began.
   const closed=await within(Promise.all(closing).then(receipts=>!receipts.includes(false)))
@@ -322,6 +334,7 @@ async function dispatch({id,method,params}) {
     }
   } finally {
     jobs.delete(id)
+    if (!jobs.size) drained?.(true)
     const s=job.session
     if (s) s.job=undefined
     // Only a request that used the session restarts its idle clock. Rejected requests leave it running.
