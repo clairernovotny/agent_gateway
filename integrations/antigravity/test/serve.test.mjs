@@ -16,15 +16,16 @@ const tag=()=>randomUUID().slice(0,8)
 
 // Installs serve.mjs beside a sibling ./launch that runs the mock gateway, as in the real layout.
 // Every run advertises freshly invented model and effort IDs, so nothing can pass by knowing an ID in advance.
-async function server(t,scenario={},idleMs) {
+async function server(t,scenario={},{idleMs=45000,controlMs=2000}={}) {
   const dir=mkdtempSync(join(tmpdir(),'antigravity-adapter-'))
   const a={value:'model-'+tag(),name:'Name '+tag(),efforts:['a1-'+tag(),'a2-'+tag(),'a3-'+tag()]}
   const b={value:'model-'+tag(),name:'Name '+tag(),efforts:['b1-'+tag(),'b2-'+tag()]}
   const fixed={value:'model-'+tag(),name:'Name '+tag(),efforts:[]}
   const models=[a,b,fixed]
   assert.match(source,/const idleMs = 45000\n/)
-  // Only the test copy gets a short idle expiry.
-  writeFileSync(join(dir,'serve.mjs'),idleMs?source.replace('const idleMs = 45000','const idleMs = '+idleMs):source)
+  assert.match(source,/const controlMs = 2000\n/)
+  // Only the test copy gets shorter timers.
+  writeFileSync(join(dir,'serve.mjs'),source.replace('const idleMs = 45000','const idleMs = '+idleMs).replace('const controlMs = 2000','const controlMs = '+controlMs))
   writeFileSync(join(dir,'launch'),'#!/bin/sh\nexec "'+process.execPath+'" "'+join(here,'mock-gateway.mjs')+'" "'+dir+'"\n')
   chmodSync(join(dir,'launch'),0o755)
   const set=s=>writeFileSync(join(dir,'scenario.json'),JSON.stringify({models,...s}))
@@ -47,7 +48,7 @@ async function server(t,scenario={},idleMs) {
   assert.deepEqual(init.serverInfo,{name:'antigravity',version:'1.2.0'})
   const base={model:a.value,effort:a.efforts[1],public:true,prompt:'hello'}
   const tool=(name,args)=>send('tools/call',{name,arguments:args})
-  return {a,b,fixed,models,base,send,write,raw,begin,collect,set,events,count,stop,tool,
+  return {a,b,fixed,models,base,send,write,raw,begin,collect,set,events,count,stop,tool,process:p,
     ask:args=>tool('research',{...base,...args}),close:sessionId=>tool('close_session',{sessionId}),
     cancel:requestId=>write({method:'notifications/cancelled',params:{requestId}})}
 }
@@ -69,7 +70,7 @@ function rejected(result,promptSent,closed) {
   return data
 }
 // The whole run must have used exactly one launcher and one upstream connection.
-const single=s=>assert.deepEqual([s.count('initialize'),s.count('session_open:pinned'),s.count('cleanup'),s.count('catalog-mutated')],[1,1,0,0])
+const single=s=>assert.deepEqual([s.count('initialize'),s.count('session_open:catalog'),s.count('cleanup'),s.count('catalog-mutated')],[1,1,0,0])
 
 test('the adapter source names no model or effort',()=>{
   assert.doesNotMatch(source,/gemini|neon|flash|claude|gpt|xhigh|['"](low|medium|high|minimal)['"]/i)
@@ -79,13 +80,13 @@ test('back-to-back one-shot calls share one launcher and close their own session
   const s=await server(t)
   assert.deepEqual((await s.send('tools/list')).tools.map(v=>v.name),['list_models','research','close_session'])
   assert.deepEqual(ok(await s.ask({})),{model:s.a.value,effort:s.a.efforts[1],answer:'hello#1',closed:true})
-  assert.deepEqual(s.events(),['initialize','session_open:pinned','session_open','config','set:thought_level','config','run:hello','wait','wait','session'])
+  assert.deepEqual(s.events(),['initialize','session_open:catalog','session_open','config','set:thought_level','config','run:hello','wait','wait','session'])
   for (const prompt of ['two','three']) assert.equal(ok(await s.ask({prompt})).answer,prompt+'#1')
   assert.deepEqual([s.count('session_open'),s.count('session')],[3,3])
   single(s)
   // Shutdown closes the catalog session, lets the launcher clean up and reports its normal exit.
   assert.equal(await s.stop(),0)
-  assert.deepEqual(s.events().slice(-2),['session:pinned','cleanup'])
+  assert.deepEqual(s.events().slice(-2),['session:catalog','cleanup'])
 })
 
 test('text-only gateway replies work and shutdown waits for slow launcher cleanup',async t=>{
@@ -138,7 +139,7 @@ test('keepSession returns an opaque ID for follow-ups that can change model and 
   assert.deepEqual(ok(await s.close(first.sessionId)),{sessionId:first.sessionId,closed:true})
   rejected(await s.close(first.sessionId),false,false)
   rejected(await s.ask({sessionId:first.sessionId}),false,false)
-  assert.deepEqual([s.count('session_open'),s.count('session'),s.count('set:model')],[1,1,3])
+  assert.deepEqual([s.count('session_open:pinned'),s.count('session_open'),s.count('session'),s.count('set:model')],[1,0,1,3])
   single(s)
 })
 
@@ -167,7 +168,7 @@ test('list_models reports live models and per-model efforts without a prompt',as
   assert.deepEqual(ok(await s.tool('list_models',{})),defaults)
   assert.deepEqual(ok(await s.tool('list_models',{model:s.a.value})),defaults)
   // The default catalog needs no session beyond the pinned one.
-  assert.deepEqual(s.events(),['initialize','session_open:pinned','config','config'])
+  assert.deepEqual(s.events(),['initialize','session_open:catalog','config','config'])
   assert.deepEqual(ok(await s.tool('list_models',{model:s.b.value})),{...defaults,model:s.b.value,effort:s.b.efforts[0],efforts:s.b.efforts})
   assert.deepEqual(ok(await s.tool('list_models',{model:s.fixed.value})),{...defaults,model:s.fixed.value,effort:null,efforts:[]})
   // Another model is inspected on its own session, which is closed again. The catalog keeps its defaults.
@@ -176,6 +177,18 @@ test('list_models reports live models and per-model efforts without a prompt',as
   assert.deepEqual(ok(await s.tool('list_models',{})),defaults)
   assert.equal(s.events().some(e=>e.startsWith('run')),false)
   assert.equal(s.count('session_open'),2)
+  single(s)
+})
+
+test('grouped select options and a call without arguments are understood',async t=>{
+  const s=await server(t,{grouped:true})
+  const listed=ok(await s.send('tools/call',{name:'list_models'}))
+  assert.deepEqual(listed.models,s.models.map(({value,name})=>({id:value,name})))
+  assert.deepEqual([listed.model,listed.effort,listed.efforts],[s.a.value,s.a.efforts[0],s.a.efforts])
+  assert.deepEqual(ok(await s.tool('list_models',{model:s.b.value})).efforts,s.b.efforts)
+  // The second model and the last effort sit in the second group.
+  assert.deepEqual(ok(await s.ask({model:s.b.value,effort:s.b.efforts[1]})),{model:s.b.value,effort:s.b.efforts[1],answer:'hello#1',closed:true})
+  rejected(await s.send('tools/call',{name:'research'}),false,false)
   single(s)
 })
 
@@ -275,8 +288,20 @@ test('a partial answer is an error with a labeled preview and no artifact path',
   single(s)
 })
 
+test('a kept session is pinned against the gateway idle discard, and only kept sessions are',async t=>{
+  // The mock gateway discards unpinned sessions idle for 150 ms, well inside the adapter's advertised expiry.
+  const s=await server(t,{gcMs:150},{idleMs:1500})
+  const {sessionId}=ok(await s.ask({keepSession:true}))
+  await sleep(400)
+  assert.equal(ok(await s.ask({sessionId})).answer,'hello#2')
+  assert.equal(ok(await s.ask({prompt:'one-shot'})).closed,true)
+  assert.equal(ok(await s.close(sessionId)).closed,true)
+  assert.deepEqual([s.count('session_open:pinned'),s.count('session_open'),s.count('session')],[1,1,2])
+  single(s)
+})
+
 test('idle sessions expire, then the idle launcher retires and a later call starts a new one',async t=>{
-  const s=await server(t,{},600)
+  const s=await server(t,{},{idleMs:600})
   const {sessionId,idleExpirySeconds}=ok(await s.ask({keepSession:true}))
   assert.equal(idleExpirySeconds,0.6)
   await sleep(350)
@@ -288,29 +313,76 @@ test('idle sessions expire, then the idle launcher retires and a later call star
   rejected(await s.ask({sessionId:'foreign'}),false,false)
   rejected(await s.ask({sessionId,public:false}),false,false)
   await sleep(450)
-  assert.deepEqual([s.count('session'),s.count('session:pinned'),s.count('cleanup')],[1,0,0])
+  assert.deepEqual([s.count('session'),s.count('session:catalog'),s.count('cleanup')],[1,0,0])
   // The stale ID is not revived, and nothing reaches the gateway.
   rejected(await s.ask({sessionId}),false,false)
   rejected(await s.close(sessionId),false,false)
   assert.equal(s.count('run:hello'),2)
   // With no session left the launcher retires cleanly after the same idle time.
   await until(()=>s.count('cleanup')===1)
-  assert.deepEqual([s.count('initialize'),s.count('session:pinned')],[1,1])
+  assert.deepEqual([s.count('initialize'),s.count('session:catalog')],[1,1])
   assert.equal(ok(await s.ask({})).closed,true)
-  assert.deepEqual([s.count('initialize'),s.count('session_open:pinned')],[2,2])
+  assert.deepEqual([s.count('initialize'),s.count('session_open:catalog')],[2,2])
   assert.equal(await s.stop(),0)
 })
 
-test('cancellation racing a completed task closes the kept session',async t=>{
-  const s=await server(t,{lateMs:300})
-  const id=s.begin('research',{...s.base,prompt:'late',keepSession:true})
+// These three need no timing: the mock decides the order of events, not a delay.
+test('cancellation ends a request whose wait the gateway never answers',async t=>{
+  const s=await server(t)
+  const id=s.begin('research',{...s.base,prompt:'stall',keepSession:true})
   await until(()=>s.count('wait'))
   s.cancel(id)
   const [reply]=await s.collect(1)
   assert.equal(reply.id,id)
   rejected(reply.result,true,true)
-  assert.deepEqual([s.count('run:late'),s.count('session')],[1,1])
+  assert.deepEqual([s.count('run:stall'),s.count('cancel'),s.count('session')],[1,1,1])
   single(s)
+})
+
+test('a task that completes exactly when it is cancelled still closes the kept session',async t=>{
+  const s=await server(t)
+  const id=s.begin('research',{...s.base,prompt:'late',keepSession:true})
+  await until(()=>s.count('wait'))
+  s.cancel(id)
+  const [reply]=await s.collect(1)
+  assert.equal(reply.id,id)
+  assert.equal('answer' in rejected(reply.result,true,true),false)
+  assert.deepEqual([s.count('run:late'),s.count('cancel'),s.count('session')],[1,1,1])
+  single(s)
+})
+
+test('a cancel that arrives before the run is acknowledged is sent again and nothing is awaited',async t=>{
+  const s=await server(t)
+  const id=s.begin('research',{...s.base,prompt:'cancel-during-run'})
+  await until(()=>s.count('run:cancel-during-run'))
+  s.cancel(id)
+  const [reply]=await s.collect(1)
+  assert.equal(reply.id,id)
+  rejected(reply.result,true,true)
+  assert.deepEqual([s.count('cancel'),s.count('wait'),s.count('session')],[2,0,1])
+  single(s)
+})
+
+test('EOF and SIGTERM together run one shutdown',async t=>{
+  const s=await server(t,{slowExitMs:300})
+  await s.ask({keepSession:true})
+  s.process.kill('SIGTERM')
+  s.process.kill('SIGTERM')
+  assert.equal(await s.stop(),0)
+  assert.deepEqual([s.count('session'),s.count('session:catalog'),s.count('cleanup')],[1,1,1])
+})
+
+test('a gateway that ignores cancel and close cannot hold up shutdown or launcher cleanup',async t=>{
+  const s=await server(t,{},{controlMs:200})
+  await s.ask({keepSession:true})
+  s.begin('research',{...s.base,prompt:'hang'})
+  await until(()=>s.count('run:hang'))
+  s.set({muteControl:true})
+  const started=Date.now()
+  // Unacknowledged closes are reported, and the launcher still got its stdin EOF and cleaned up.
+  assert.equal(await s.stop(),1)
+  assert.ok(Date.now()-started<3000)
+  assert.deepEqual([s.count('cancel'),s.count('session'),s.count('cleanup')],[1,3,1])
 })
 
 test('a wrong-session result fails closed, and a crashed launcher loses its sessions without a repeat prompt',async t=>{
@@ -334,6 +406,6 @@ test('closing the connection closes every kept session and the launcher',async t
   await s.ask({keepSession:true})
   await s.ask({keepSession:true,model:s.b.value,effort:s.b.efforts[0]})
   assert.equal(await s.stop(),0)
-  assert.deepEqual([s.count('session'),s.count('session:pinned'),s.count('cleanup')],[2,1,1])
+  assert.deepEqual([s.count('session'),s.count('session:catalog'),s.count('cleanup')],[2,1,1])
   assert.equal(s.count('initialize'),1)
 })

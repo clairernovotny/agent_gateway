@@ -24,6 +24,8 @@ const serverInfo = {name:'antigravity',version:'1.2.0'}
 const exitMs = 20000
 // Kept sessions are closed here, before the gateway discards them at 60 idle seconds. The launcher retires after the same idle time with no sessions.
 const idleMs = 45000
+// During shutdown each cancel or close gets this long, so a silent gateway cannot use up the launcher's cleanup time.
+const controlMs = 2000
 const openArgs = {provider:'agy',cwd:'/public',permissionPolicy:'read_only',thoughtCapture:'none'}
 const sessions = new Map() // local opaque ID -> session
 const jobs = new Map() // MCP request ID -> job
@@ -38,7 +40,7 @@ function rpc(b,method,params) {
   if (b.dead) return Promise.reject()
   const id=++b.seq
   return new Promise((resolve,reject)=>{
-    const timer=setTimeout(()=>{b.pending.delete(id); reject()},45000)
+    const timer=setTimeout(()=>{b.pending.delete(id); reject()},stopping?controlMs:45000)
     b.pending.set(id, msg=>{
       clearTimeout(timer)
       b.pending.delete(id)
@@ -140,7 +142,8 @@ async function expire(s) {
 }
 async function open(job,kept) {
   const b=await ensure()
-  const remoteId=(await call(b,'session_open',openArgs)).sessionId
+  // A kept session is pinned so the gateway's own idle discard cannot end it before the advertised expiry. The adapter always closes it.
+  const remoteId=(await call(b,'session_open',{...openArgs,...(kept && {pinned:true})})).sessionId
   if (!remoteId || typeof remoteId!=='string') throw Error()
   const s={id:randomUUID(),backend:b,remoteId,kept,job}
   sessions.set(s.id,s)
@@ -159,7 +162,9 @@ function claim(a,job) {
 }
 const list=async(b,id)=>(await call(b,'config',{sessionId:id,action:'list'})).configOptions
 const option=(options,id)=>options.find(o=>o.id===id)
-const values=o=>o?.options?.map(v=>v.value) ?? []
+// Select options arrive flat or as {group,name,options} groups.
+const choices=o=>(o?.options ?? []).flatMap(v=>Array.isArray(v.options)?v.options:[v])
+const values=o=>choices(o).map(v=>v.value)
 const unknownModel=()=>new Refusal('That model is not offered by Antigravity. Call list_models for the current IDs.')
 // Selects a model on a session's own configuration and reads it back exactly.
 async function selectModel(s,model) {
@@ -184,8 +189,8 @@ const handlers = {
     job.started=true
     const b=await ensure()
     const catalog=await list(b,b.catalog)
-    const models=option(catalog,'model')?.options?.map(({value,name})=>({id:value,name}))
-    if (!models?.length) throw Error()
+    const models=choices(option(catalog,'model')).map(({value,name})=>({id:value,name}))
+    if (!models.length) throw Error()
     const defaultModel=option(catalog,'model').currentValue
     if (a.model===undefined || a.model===defaultModel) return {models,defaultModel,...describe(catalog)}
     if (!models.some(m=>m.id===a.model)) throw unknownModel()
@@ -217,8 +222,11 @@ const handlers = {
     job.sent=true
     const {taskId}=await call(b,'run',{sessionId:remoteId,prompt,waitMs:0})
     if (!taskId) throw Error()
+    job.running=true
+    if (stopping || job.cancelled) throw Error()
     for (let i=0;i<12;i++) {
-      const result=await call(b,'wait',{taskIds:[taskId],timeoutMs:20000})
+      // Cancellation ends this wait at once, whatever the gateway answers and whenever.
+      const result=await Promise.race([call(b,'wait',{taskIds:[taskId],timeoutMs:20000}),job.aborted])
       // A cancellation that raced a completed task must not hand back a kept session.
       if (job.cancelled || stopping) throw Error()
       if (result.reason==='heartbeat') continue
@@ -242,16 +250,21 @@ const handlers = {
       : {error:'Antigravity did not acknowledge the session close. The session ID is no longer usable.',sessionId:s.id,promptSent:false,closed:false}
   }
 }
+const cancelRemote=s=>call(s.backend,'cancel',{sessionId:s.remoteId}).catch(()=>{})
 // Cancels one request on its own session. Other sessions are untouched.
 async function cancel(job) {
   job.cancelled=true
-  const s=job.session
-  if (s) await call(s.backend,'cancel',{sessionId:s.remoteId}).catch(()=>{})
+  job.abort()
+  // A cancel that reaches the gateway before the task exists stops nothing, so the failure path sends it again.
+  job.stopped=job.running
+  if (job.session) await cancelRemote(job.session)
 }
-async function shutdown() {
-  if (stopping) return
+// EOF, a signal and a broken pipe can all ask for shutdown. They share one run of it.
+let stopped
+const shutdown=()=>stopped ??= stop()
+async function stop() {
   stopping=true
-  setTimeout(()=>process.exit(1),exitMs+5000).unref()
+  setTimeout(()=>process.exit(1),3*controlMs+exitMs+1000).unref()
   await Promise.allSettled([...jobs.values()].map(cancel))
   const closed=await Promise.all([...sessions.values()].map(close))
   await retiring
@@ -273,10 +286,12 @@ async function dispatch({id,method,params}) {
   if (method!=='tools/call') return send(process.stdout,{id,error:{code:-32601,message:'Unknown method'}})
   if (stopping || jobs.has(id)) return reply({error:'Antigravity is shutting down or the request ID is already in use. Nothing was sent.',promptSent:false,closed:false},true)
   const job={}
+  job.aborted=new Promise((_,reject)=>{ job.abort=reject })
+  job.aborted.catch(()=>{})
   jobs.set(id,job)
   clearTimeout(retireTimer)
   try {
-    const tool=tools.find(t=>t.name===params?.name), a=params?.arguments
+    const tool=tools.find(t=>t.name===params?.name), a=params?.arguments ?? {}
     if (!tool || !a || typeof a!=='object' || Object.keys(a).some(k=>!Object.hasOwn(tool.inputSchema.properties,k))) throw Error()
     if (a.model!==undefined && (typeof a.model!=='string' || !a.model)) throw Error()
     const data=await handlers[tool.name](a,job)
@@ -287,8 +302,9 @@ async function dispatch({id,method,params}) {
     // No session existed, so there is no close status to report.
     else if (!s) reply({error:said || 'Antigravity gateway failed before a session was created. Nothing was sent.',promptSent:false},true)
     else {
-      if (job.sent && !job.cancelled) await cancel(job)
-      const closed=!stopping && await close(s)
+      if (job.sent && !job.stopped) await cancelRemote(s)
+      // Shutdown closes the sessions it finds. One opened after that is still closed here.
+      const closed=sessions.has(s.id) && await close(s)
       reply({error:(said || 'Antigravity failed or was cancelled.')+(job.sent?' The prompt was sent. Do not resend it blindly.':' The prompt was not sent.')+(closed?' The session is closed.':' The session close was not acknowledged.'),...job.partial,promptSent:Boolean(job.sent),closed},true)
     }
   } finally {

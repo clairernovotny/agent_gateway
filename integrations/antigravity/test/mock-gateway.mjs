@@ -12,54 +12,70 @@ const sessions=new Map()
 let opened=0
 async function handle({id,method,params}) {
   const s=scenario(), a=params.arguments, name=params.name?.replace('agent_acp_','')
-  const st=sessions.get(a?.sessionId) ?? [...sessions.values()].find(v=>v.task===a?.taskIds?.[0])
+  let st=sessions.get(a?.sessionId) ?? [...sessions.values()].find(v=>v.task===a?.taskIds?.[0])
+  // Like the real gateway, an idle session that is not pinned is discarded.
+  if (st && !st.pinned && s.gcMs && Date.now()-st.last>s.gcMs) { sessions.delete(st.id); st=undefined }
+  if (st) st.last=Date.now()
   const efforts=()=>s.models.find(m=>m.value===st.model).efforts
+  // The live provider sends select options flat or grouped.
+  const select=options=>s.grouped?[{group:'g1',name:'Group',options:options.slice(0,1)},{group:'g2',name:'Other',options:options.slice(1)}]:options
+  // A silent gateway: control calls get no reply at all.
+  if (s.muteControl && ['cancel','session'].includes(name)) return log(name)
   let data={ok:false}
   switch (name) {
     case undefined: log(method); data={}; break
-    case 'session_open':
-      log(a.pinned?'session_open:pinned':'session_open')
-      if (s.openFails && !a.pinned) break
+    case 'session_open': {
+      // The adapter opens its catalog session first, before any other.
+      const catalog=opened===0
+      log(catalog?'session_open:catalog':a.pinned?'session_open:pinned':'session_open')
+      if (s.openFails && !catalog) break
       data={sessionId:'remote-'+ ++opened}
-      sessions.set(data.sessionId,{id:data.sessionId,pinned:a.pinned,model:s.models[0].value,effort:s.models[0].efforts[0],runs:0,ticks:0})
+      const made={id:data.sessionId,catalog,pinned:a.pinned,last:Date.now(),model:s.models[0].value,effort:s.models[0].efforts[0],runs:0,ticks:0}
+      made.whenCancelled=new Promise(resolve=>{ made.signal=resolve })
+      sessions.set(made.id,made)
       break
+    }
     case 'session':
-      log(st?.pinned?'session:pinned':'session')
-      if (!st || a.action!=='close' || (st.pinned?s.catalogCloseFails:s.closeFails)) break
+      log(st?.catalog?'session:catalog':'session')
+      if (!st || a.action!=='close' || (st.catalog?s.catalogCloseFails:s.closeFails)) break
       sessions.delete(st.id)
       // Same payload as the real gateway's session close.
-      data=s.noOk && !st.pinned?{closed:st.id}:{ok:true,closed:s.wrongReceipt && !st.pinned?'other':st.id}
+      data=s.noOk && !st.catalog?{closed:st.id}:{ok:true,closed:s.wrongReceipt && !st.catalog?'other':st.id}
       break
     case 'config':
       if (!st) break
       if (a.action==='set') {
-        log(st.pinned?'catalog-mutated':'set:'+a.configId)
+        log(st.catalog?'catalog-mutated':'set:'+a.configId)
         const model=s.models.find(m=>m.value===a.value)
         if (a.configId==='model' && model && !s.stickyModel) { st.model=model.value; st.effort=model.efforts[0] }
         if (a.configId==='thought_level' && efforts().includes(a.value) && !s.stickyEffort) st.effort=a.value
       } else log('config')
       // Same option shape as the live provider. A fixed model advertises no thought_level at all.
       data={configOptions:[
-        {id:'model',type:'select',currentValue:st.model,options:s.models.map(({value,name})=>({value,name}))},
-        ...(efforts().length?[{id:'thought_level',type:'select',currentValue:st.effort,options:efforts().map(value=>({value,name:value.toUpperCase()}))}]:[])]}
+        {id:'model',type:'select',currentValue:st.model,options:select(s.models.map(({value,name})=>({value,name})))},
+        ...(efforts().length?[{id:'thought_level',type:'select',currentValue:st.effort,options:select(efforts().map(value=>({value,name:value.toUpperCase()})))}]:[])]}
       break
     case 'run':
       log('run:'+a.prompt)
       if (s.crashOnRun) process.exit(1)
-      if (!st || st.pinned) break
+      if (!st || st.catalog) break
+      // This run is acknowledged only after a cancel has already arrived, which therefore stopped nothing.
+      if (a.prompt==='cancel-during-run') await st.whenCancelled
       st.prompt=a.prompt
       st.task='task-'+st.id+'-'+ ++st.runs
       data={taskId:st.task}
       break
-    case 'cancel': log('cancel'); if (st) { st.cancelled=true; data={ok:true} } break
+    case 'cancel': log('cancel'); if (st) { st.cancelled=Boolean(st.task); st.signal(); data={ok:true} } break
     case 'wait': {
       log('wait')
       if (!st) break
-      const delay=/^delay=(\d+)/.exec(st.prompt)?.[1] ?? s.lateMs
-      if (st.cancelled) data={tasks:[{taskId:st.task,sessionId:st.id,status:'cancelled'}]}
+      // stall: this wait is never answered. late: the task completes at the very moment the cancel arrives.
+      if (st.prompt==='stall') return
+      if (st.prompt==='late') await st.whenCancelled
+      const delay=/^delay=(\d+)/.exec(st.prompt)?.[1]
+      if (st.cancelled && st.prompt!=='late') data={tasks:[{taskId:st.task,sessionId:st.id,status:'cancelled'}]}
       else if (st.prompt==='hang' || (!delay && ++st.ticks%2===1)) { await sleep(30); data={reason:'heartbeat'} }
       else {
-        // A delay completes the task even if a cancel is already queued behind this wait.
         if (delay) await sleep(Number(delay))
         const partial={
           omitted:{text:'part',totalBytes:70000,omittedBytes:4464,textArtifact:{path:'/private/state/final.txt',bytes:70000,complete:true}},
