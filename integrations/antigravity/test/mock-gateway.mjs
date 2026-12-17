@@ -21,6 +21,9 @@ async function handle({id,method,params}) {
   const select=options=>s.grouped?[{group:'g1',name:'Group',options:options.slice(0,1)},{group:'g2',name:'Other',options:options.slice(1)}]:options
   // A silent gateway: control calls get no reply at all.
   if (s.muteControl && ['cancel','session'].includes(name)) return log(name)
+  // stallInit: the gateway never finishes starting. holdClose: a worker session close is never answered.
+  if (s.stallInit && method==='initialize') return log(method)
+  if (s.holdClose && name==='session' && !st?.catalog) return log(name)
   let data={ok:false}
   switch (name) {
     case undefined: log(method); data={}; break
