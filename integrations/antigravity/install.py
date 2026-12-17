@@ -230,9 +230,11 @@ def registrations():
     """Map each registered Codex MCP server name to (command, args). Stops when the list cannot be read."""
     r = sp.run(['codex', 'mcp', 'list', '--json'], capture_output=True, text=True)
     try:
-        if r.returncode:
+        servers = json.loads(r.stdout)
+        # Only a list of named entries counts as a listing, so {} or "" cannot pass for "nothing registered".
+        if r.returncode or not isinstance(servers, list) or not all(isinstance(s, dict) and isinstance(s.get('name'), str) and s['name'] for s in servers):
             raise ValueError
-        return {s['name']: ((s.get('transport') or {}).get('command'), (s.get('transport') or {}).get('args')) for s in json.loads(r.stdout)}
+        return {s['name']: ((s.get('transport') or {}).get('command'), (s.get('transport') or {}).get('args')) for s in servers}
     except (ValueError, KeyError, TypeError, AttributeError):
         fail('could not read Codex MCP registrations, nothing was changed')
 

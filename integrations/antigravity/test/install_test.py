@@ -154,7 +154,7 @@ esac
         self.run_install()
         first = self.current()
         git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
-        for status, output in ((1, '[{"name": "antigravity"'), (0, 'not json'), (0, '{"name": "antigravity"}')):
+        for status, output in ((1, '[{"name": "antigravity"'), (0, 'not json'), (0, '{"name": "antigravity"}'), (0, '{}'), (0, '""'), (0, '[{}]')):
             with self.subTest(status=status, output=output):
                 self.codex_list = status
                 (self.tmp / 'list-output').write_text(output)
@@ -179,7 +179,7 @@ esac
         self.run_install()
         first = self.current()
         git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
-        script(self.tmp / 'bin/codex', '[ "$2" = list ] && {{ echo "[]"; exit 0; }}; exit 3\n'.replace('{{', '{').replace('}}', '}'))
+        script(self.tmp / 'bin/codex', '[ "$2" = list ] && { echo "[]"; exit 0; }; exit 3\n')
         with self.assertRaises(SystemExit):
             self.run_install('--register')
         self.assertEqual(self.current(), first)
