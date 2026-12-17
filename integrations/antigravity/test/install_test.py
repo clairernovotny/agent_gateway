@@ -1,0 +1,258 @@
+"""Offline installer tests. No network, container, provider or Codex config is touched.
+Run: python3 -m unittest discover -s integrations/antigravity/test -p '*_test.py'
+"""
+import base64, hashlib, importlib.util, io, json, os, re, shlex, shutil, subprocess as sp, sys, tarfile, tempfile, unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SRC = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('neon_install', SRC / 'install.py')
+install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(install)
+
+
+def git(repo, *a):
+    return sp.run(['git', '-C', str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def script(path, body):
+    path.write_text('#!/bin/sh\n' + body)
+    path.chmod(0o755)
+
+
+class InstallerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='neon install test '))  # space exercises quoting
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        t = self.tmp
+        # Fake gateway source repo: a pinned gateway commit, then the integration files.
+        repo = self.repo = t / 'fork'
+        (repo / 'src').mkdir(parents=True)
+        (repo / 'src/index.js').write_text('export {}\n')
+        git(repo.parent, 'init', '-q', str(repo))
+        for k, v in (('user.name', 't'), ('user.email', 't@example.invalid'), ('commit.gpgsign', 'false')):
+            git(repo, 'config', k, v)
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-qm', 'gateway')
+        commit, tree = git(repo, 'rev-parse', 'HEAD'), git(repo, 'rev-parse', 'HEAD^{tree}')
+        here = repo / 'integrations/antigravity'
+        shutil.copytree(SRC, here, ignore=shutil.ignore_patterns('test', '__pycache__'))
+        git(repo, 'add', '.')
+        git(repo, 'commit', '-qm', 'integration')
+        # Fake npm package with bundled dependencies.
+        tgz = self.tgz = t / 'pkg.tgz'
+        with tarfile.open(tgz, 'w:gz') as tf:
+            for name, data in (('package/package.json', b'{}'), ('package/node_modules/dep/index.js', b'1\n')):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        data = tgz.read_bytes()
+        release = t / 'expect'
+        (release / 'src').mkdir(parents=True)
+        (release / 'src/index.js').write_text('export {}\n')
+        (release / 'node_modules/dep').mkdir(parents=True)
+        (release / 'node_modules/dep/index.js').write_bytes(b'1\n')
+        count, digest = install.manifest(release)
+        self.kernel = t / 'vmlinux'
+        self.kernel.write_bytes(b'kernel')
+        bin_ = t / 'bin'
+        bin_.mkdir()
+        self.agy = bin_ / 'agy'
+        script(self.agy, 'exit 0\n')
+        script(bin_ / 'node', 'echo v24.1.0\n')
+        state = t / 'image-present'
+        script(bin_ / 'container', f'''case "$1 $2" in
+"--version ") echo "container CLI version 1.7.1 (build: release)";;
+"image inspect") [ -e "{state}" ] && echo '[{{"id":"abc"}}]' || exit 1;;
+"image pull") echo "$@" > "{state}";;
+esac
+''')
+        self.codex_log = t / 'codex.log'
+        self.codex_get = 1
+        script(bin_ / 'codex', f'[ "$2" = get ] && exit $(cat "{t}/get-status"); printf "%s\\n" "$@" > "{self.codex_log}"\n')
+        self.state = state
+        pins = json.loads(json.dumps(install.PINS))
+        pins['gateway'].update(commit=commit, tree=tree, files=count, manifest_sha256=digest)
+        pins['npm'].update(sha512=base64.b64encode(hashlib.sha512(data).digest()).decode(), sha256=hashlib.sha256(data).hexdigest())
+        pins['kernel']['sha256'] = hashlib.sha256(b'kernel').hexdigest()
+        pins['agy']['sha256'] = install.sha256(self.agy)
+        pins['container']['image_id'] = 'abc'
+        for p in (mock.patch.object(install, 'PINS', pins), mock.patch.object(install, 'HERE', here),
+                  mock.patch.object(install, 'verify_signature', lambda p: None),
+                  mock.patch.dict(os.environ, {'PATH': f'{bin_}:/usr/bin:/bin'})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.prefix = t / 'prefix with space'
+        self.pins = pins
+
+    def run_install(self, *extra, kernel=None):
+        (self.tmp / 'get-status').write_text(str(self.codex_get))
+        argv = ['--prefix', str(self.prefix), '--npm-tarball', str(self.tgz), '--kernel', str(kernel or self.kernel), '--agy', str(self.agy), *extra]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            install.main(argv, source=str(self.repo))
+        return out.getvalue()
+
+    def current(self):
+        return os.readlink(self.prefix / 'current')
+
+    def staging_left(self):
+        return [p for p in (self.prefix / 'versions').iterdir() if p.name.startswith('.staging-')]
+
+    def test_install_upgrade_and_failed_upgrade(self):
+        out = self.run_install()
+        first = self.current()
+        v = self.prefix / first
+        self.assertTrue(first.startswith('versions/1.9.0-'))
+        self.assertIn('pull --platform linux/arm64 docker.io/library/node@sha256:', self.state.read_text())
+        launch = (v / 'launch').read_text()
+        self.assertIn(f"PATH=/usr/bin:/bin {sys.executable} -I -u", launch.replace("'", ''))
+        self.assertTrue(os.access(v / 'launch', os.X_OK))
+        for f in install.FILES + ['vmlinux', 'release/src/index.js', 'release/node_modules/dep/index.js']:
+            self.assertTrue((v / f).is_file(), f)
+        info = json.loads((v / 'install.json').read_text())
+        self.assertEqual(info['integration_commit'], git(self.repo, 'rev-parse', 'HEAD'))
+        self.assertEqual(info['agy'], os.path.realpath(self.agy))
+        self.assertIn("codex mcp add railyard-neon -- ", out)
+        self.assertIn(f"'{self.prefix}/current/serve.mjs'", out)
+        self.assertFalse(self.codex_log.exists())
+        # A failed upgrade keeps the previous version current and leaves no staging directory.
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
+        bad = self.tmp / 'bad-kernel'
+        bad.write_bytes(b'other')
+        with self.assertRaises(SystemExit):
+            self.run_install(kernel=bad)
+        self.assertEqual(self.current(), first)
+        self.assertEqual(self.staging_left(), [])
+        self.run_install()
+        self.assertNotEqual(self.current(), first)
+        self.assertTrue((self.prefix / first / 'launch').is_file(), 'previous version kept for rollback')
+        with self.assertRaises(SystemExit):
+            self.run_install()  # same revision is never overwritten
+
+    def test_register(self):
+        self.run_install('--register')
+        args = self.codex_log.read_text().splitlines()
+        self.assertEqual(args[:4], ['mcp', 'add', 'railyard-neon', '--'])
+        self.assertEqual(args[5], f'{self.prefix}/current/serve.mjs')
+
+    def test_register_leaves_existing_registration(self):
+        self.run_install()
+        first = self.current()
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
+        self.codex_get = 0
+        with self.assertRaises(SystemExit):
+            self.run_install('--register')
+        self.assertFalse(self.codex_log.exists())
+        self.assertEqual(self.current(), first)
+
+    def test_failed_registration_keeps_current(self):
+        self.run_install()
+        first = self.current()
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'integration change')
+        script(self.tmp / 'bin/codex', '[ "$2" = get ] && exit 1; exit 3\n')
+        with self.assertRaises(SystemExit):
+            self.run_install('--register')
+        self.assertEqual(self.current(), first)
+
+    def test_homebrew_wrapper_resolves_to_signed_binary(self):
+        cask = self.tmp / 'cask'
+        (cask / '.homebrew-command-wrappers').mkdir(parents=True)
+        shutil.copy(self.agy, cask / 'antigravity')
+        script(cask / '.homebrew-command-wrappers/agy', 'exec antigravity "$@"\n')
+        argv = ['--prefix', str(self.prefix), '--npm-tarball', str(self.tgz), '--kernel', str(self.kernel), '--agy', str(cask / '.homebrew-command-wrappers/agy')]
+        (self.tmp / 'get-status').write_text('1')
+        with redirect_stdout(io.StringIO()):
+            install.main(argv, source=str(self.repo))
+        info = json.loads((self.prefix / 'current/install.json').read_text())
+        self.assertEqual(info['agy'], os.path.realpath(cask / 'antigravity'))
+
+    def test_rejects_wrong_npm_package_and_dirty_checkout(self):
+        self.tgz.write_bytes(self.tgz.read_bytes() + b'x')
+        with self.assertRaises(SystemExit):
+            self.run_install()
+        self.assertFalse((self.prefix / 'current').exists())
+        (self.repo / 'src/index.js').write_text('changed\n')
+        with self.assertRaises(SystemExit):
+            self.run_install()
+
+    @unittest.skipUnless(sys.version_info >= (3, 14) or shutil.which('zstd'), 'needs zstd support')
+    def test_kernel_from_archive(self):
+        archive = self.tmp / 'kata.tar.zst'
+        member = self.pins['kernel']['archive_member']
+        tar = self.tmp / 'kata.tar'
+        with tarfile.open(tar, 'w') as tf:
+            tf.add(self.kernel, './' + member)
+        sp.run(['zstd', '-q', '-o', str(archive), str(tar)], check=True) if shutil.which('zstd') else archive.write_bytes(__import__('compression.zstd').zstd.compress(tar.read_bytes()))
+        self.pins['kernel']['archive_sha256'] = install.sha256(archive)
+        self.run_install(kernel=archive)
+        self.assertEqual((self.prefix / 'current/vmlinux').read_bytes(), b'kernel')
+
+    def test_extract_rejects_unsafe_members(self):
+        for name, kind in (('../escape', tarfile.REGTYPE), ('/abs', tarfile.REGTYPE), ('link', tarfile.SYMTYPE)):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w') as tf:
+                info = tarfile.TarInfo(name)
+                info.type = kind
+                info.linkname = '/etc/passwd' if kind == tarfile.SYMTYPE else ''
+                tf.addfile(info, io.BytesIO(b''))
+            buf.seek(0)
+            with tarfile.open(fileobj=buf) as tf, self.assertRaises(SystemExit):
+                install.extract(tf, self.tmp / 'out')
+
+
+class LaunchTest(unittest.TestCase):
+    def test_end_of_input_exits_zero(self):
+        t = Path(tempfile.mkdtemp(prefix='neon-launch-'))
+        self.addCleanup(shutil.rmtree, t, ignore_errors=True)
+        v = t / 'version'
+        v.mkdir()
+        for f in ('backend.py', 'official.sb', 'vm/control.mjs', 'vm/lane.mjs'):
+            (v / f).parent.mkdir(exist_ok=True)
+            shutil.copy(SRC / f, v / f)
+        (v / 'launch').write_text((SRC / 'launch.in').read_text().replace('@PYTHON@', shlex.quote(sys.executable)))
+        (v / 'launch').chmod(0o700)
+        (v / 'vmlinux').write_bytes(b'kernel')
+        agy, container = t / 'agy', t / 'container'
+        script(agy, 'while read -r l; do :; done\n')
+        script(container, f'''case "$1" in
+image) echo '[{{"id":"abc"}}]';;
+run) : > "{t}/started"; while read -r l; do :; done; : > "{t}/eof";;
+esac
+''')
+        pins = json.loads((SRC / 'pins.json').read_text())
+        pins['agy']['sha256'] = install.sha256(agy)
+        pins['kernel']['sha256'] = hashlib.sha256(b'kernel').hexdigest()
+        pins['container']['image_id'] = 'abc'
+        (v / 'pins.json').write_text(json.dumps(pins))
+        (v / 'install.json').write_text(json.dumps({'agy': str(agy), 'container': str(container)}))
+        p = sp.Popen([str(v / 'launch')], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, env={'HOME': str(t)})
+        out, err = p.communicate(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n', timeout=60)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertTrue((t / 'started').exists() and (t / 'eof').exists(), 'controller saw a clean end of input')
+
+
+class TrackedFilesTest(unittest.TestCase):
+    def test_no_local_paths_or_inline_pins(self):
+        for p in SRC.rglob('*'):
+            if p.is_file() and '__pycache__' not in p.parts:
+                text = p.read_text()
+                for bad in ('/Us' + 'ers/', '/opt/' + 'homebrew', 'Cask' + 'room'):
+                    self.assertNotIn(bad, text, p)
+        backend = (SRC / 'backend.py').read_text()
+        self.assertIsNone(re.search(r'[0-9a-f]{64}', backend), 'digests belong in pins.json')
+        self.assertEqual(set(re.findall(r'@[A-Z]+@', (SRC / 'official.sb').read_text())), {'@HOME@', '@AGY@', '@LIVE@'})
+
+    def test_pinned_commit_in_fork_checkout(self):
+        g = install.PINS['gateway']
+        try:
+            tree = git(SRC, 'rev-parse', g['commit'] + '^{tree}')
+        except sp.CalledProcessError:
+            self.skipTest('pinned commit not present in this checkout')
+        self.assertEqual(tree, g['tree'])
+        self.assertEqual(len(git(SRC, 'ls-tree', '-r', '--full-tree', '--name-only', g['commit']).splitlines()), 155)
+
+
+if __name__ == '__main__':
+    unittest.main()

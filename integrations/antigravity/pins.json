@@ -1,0 +1,35 @@
+{
+ "gateway": {
+  "version": "1.9.0",
+  "commit": "9669951151ae9650731e2c1d23e94104056f6e2d",
+  "tree": "ffa651de5c88f3ed248118946d9e620358cb1d64",
+  "files": 5901,
+  "manifest_sha256": "04c98c66eadd66d0391afee6a2c536dc0cd6718a5acc725d1d64024ce3c44656"
+ },
+ "npm": {
+  "url": "https://registry.npmjs.org/acp-gateway-daemon/-/acp-gateway-daemon-1.9.0.tgz",
+  "sha512": "5sV/ROLKX3RBKOyAY0HU68tI60vwim9FQnMo27/NS9qK+XEIUh9q6ugfSZDOPVyLtvQf7ub5jLXxEj+JIis+KQ==",
+  "sha256": "b17dd299b9cda55ca22a7b1e98d72596292e58809933a6a46045fcff753957b5"
+ },
+ "kernel": {
+  "sha256": "98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511",
+  "archive_url": "https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst",
+  "archive_sha256": "2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6",
+  "archive_member": "opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug"
+ },
+ "agy": {
+  "version": "1.5.31",
+  "sha256": "e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8",
+  "requirement": "anchor apple generic and certificate leaf[subject.OU] = \"EQHXZ8M8AV\""
+ },
+ "container": {
+  "version": "1.7.1",
+  "image": "docker.io/library/node@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623",
+  "image_id": "49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623"
+ },
+ "node_major": 24,
+ "python_min": [
+  3,
+  11
+ ]
+}

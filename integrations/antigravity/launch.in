@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+cd -P "$(dirname "$0")"
+exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin @PYTHON@ -I -u "$PWD/backend.py"
