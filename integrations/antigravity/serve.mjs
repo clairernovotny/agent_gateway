@@ -26,9 +26,12 @@ const exitMs = 20000
 const idleMs = 45000
 // During shutdown each cancel or close gets this long, so a silent gateway cannot use up the launcher's cleanup time.
 const controlMs = 2000
+// The gateway refuses larger prompts. Checking here keeps an oversized one from opening or touching any session.
+const maxPromptBytes = 1000000
 const openArgs = {provider:'agy',cwd:'/public',permissionPolicy:'read_only',thoughtCapture:'none'}
 const sessions = new Map() // local opaque ID -> session
 const jobs = new Map() // MCP request ID -> job
+const closing = new Set() // session closes still awaiting their receipt
 let backend, retiring, retireTimer, stopping=false, dirty=false
 // An error whose message is safe and useful to show the caller.
 class Refusal extends Error {}
@@ -100,6 +103,7 @@ function start() {
 // Every request shares one launcher. Concurrent first requests wait on the same startup.
 async function ensure() {
   await retiring
+  if (stopping) throw Error()
   backend ??= start()
   const b=backend
   await b.ready
@@ -107,9 +111,14 @@ async function ensure() {
 }
 // Closed means the gateway acknowledged exactly this session.
 const closeRemote=(b,id)=>call(b,'session',{action:'close',sessionId:id}).then(ack=>ack.ok===true && ack.closed===id,()=>false)
+// Resolves false when a control step takes too long, so teardown always leaves the launcher its cleanup time.
+const within=p=>Promise.race([p,new Promise(resolve=>setTimeout(resolve,controlMs,false))])
 function close(s) {
   drop(s)
-  return closeRemote(s.backend,s.remoteId)
+  // The session is forgotten at once, so shutdown follows the pending receipt here instead.
+  const receipt=closeRemote(s.backend,s.remoteId).finally(()=>closing.delete(receipt))
+  closing.add(receipt)
+  return receipt
 }
 // Closes the catalog session, ends the launcher on stdin EOF and waits for its own cleanup. True only for an acknowledged close and a normal exit.
 async function retire() {
@@ -119,7 +128,7 @@ async function retire() {
   backend=undefined
   let done
   retiring=new Promise(resolve=>{ done=resolve })
-  const acknowledged=await b.ready.then(()=>closeRemote(b,b.catalog),()=>false)
+  const acknowledged=await within(b.ready.then(()=>closeRemote(b,b.catalog),()=>false))
   abandon(b)
   if (b.child.exitCode===null && !b.child.signalCode) {
     const timer=setTimeout(()=>b.child.kill('SIGKILL'),exitMs)
@@ -137,7 +146,8 @@ function settle() {
 }
 async function expire(s) {
   if (s.job || stopping || !sessions.has(s.id)) return
-  await close(s)
+  // Nobody is waiting for this result, so a failed close is reported through the exit status.
+  if (!await close(s)) dirty=true
   settle()
 }
 async function open(job,kept) {
@@ -202,6 +212,7 @@ const handlers = {
     const {prompt,keepSession}=a
     if (a.public!==true || typeof prompt!=='string' || !prompt.trim() || typeof a.model!=='string' || !a.model) throw Error()
     if ((a.effort!==undefined && (typeof a.effort!=='string' || !a.effort)) || (keepSession!==undefined && typeof keepSession!=='boolean')) throw Error()
+    if (Buffer.byteLength(prompt)>maxPromptBytes) throw new Refusal('The prompt is larger than '+maxPromptBytes+' UTF-8 bytes. Nothing was sent and any kept session is unchanged.')
     const s=Object.hasOwn(a,'sessionId') ? claim(a,job) : undefined
     job.started=true
     const {backend:b,remoteId}=s ?? await open(job,Boolean(keepSession))
@@ -266,11 +277,13 @@ async function stop() {
   stopping=true
   setTimeout(()=>process.exit(1),3*controlMs+exitMs+1000).unref()
   await Promise.allSettled([...jobs.values()].map(cancel))
-  const closed=await Promise.all([...sessions.values()].map(close))
+  for (const s of [...sessions.values()]) void close(s)
+  // Includes closes that were already in flight when shutdown began.
+  const closed=await within(Promise.all(closing).then(receipts=>!receipts.includes(false)))
   await retiring
   await retire()
   // A launcher that crashed or failed its teardown, or an unacknowledged close, is reported through the exit status.
-  process.exit(dirty || closed.includes(false) ? 1 : 0)
+  process.exit(dirty || !closed ? 1 : 0)
 }
 async function dispatch({id,method,params}) {
   // Clients that only read one of structuredContent or text get identical fields either way.

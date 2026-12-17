@@ -363,6 +363,61 @@ test('a cancel that arrives before the run is acknowledged is sent again and not
   single(s)
 })
 
+test('a prompt over the gateway limit is refused before any launcher or session is touched',async t=>{
+  const s=await server(t)
+  // 500,001 two-byte characters are under the limit by length but over it in UTF-8 bytes.
+  const tooLong=['x'.repeat(1000001),'é'.repeat(500001)]
+  for (const prompt of tooLong) assert.match(rejected(await s.ask({prompt}),false,false).error,/1000000 UTF-8 bytes/)
+  assert.deepEqual(s.events(),[])
+  const {sessionId}=ok(await s.ask({keepSession:true}))
+  for (const prompt of tooLong) rejected(await s.ask({sessionId,prompt}),false,false)
+  // Exactly the limit in multi-byte characters is accepted, and the kept session is intact.
+  const exact='é'.repeat(500000)
+  assert.equal(ok(await s.ask({sessionId,prompt:exact})).answer,exact+'#2')
+  assert.deepEqual([s.count('session_open:pinned'),s.count('session_open'),s.count('session')],[1,0,0])
+  assert.equal(s.events().filter(e=>e.startsWith('run:')).length,2)
+  single(s)
+})
+
+test('shutdown is bounded when the gateway never finishes starting',async t=>{
+  const s=await server(t,{stallInit:true},{controlMs:200})
+  s.begin('research',s.base)
+  await until(()=>s.count('initialize'))
+  const started=Date.now()
+  assert.equal(await s.stop(),1)
+  // The launcher still got its stdin EOF and cleaned up, and no second launcher was started.
+  assert.ok(Date.now()-started<3000)
+  assert.deepEqual([s.count('initialize'),s.count('cleanup')],[1,1])
+})
+
+test('shutdown is bounded when an idle retirement is already waiting on the catalog close',async t=>{
+  const s=await server(t,{},{idleMs:300,controlMs:200})
+  assert.equal(ok(await s.ask({})).closed,true)
+  s.set({muteControl:true})
+  await until(()=>s.count('session')===2)
+  const started=Date.now()
+  assert.equal(await s.stop(),1)
+  assert.ok(Date.now()-started<3000)
+  assert.deepEqual([s.count('initialize'),s.count('cleanup')],[1,1])
+})
+
+test('a worker close lost in the background fails the exit status even when the launcher exits cleanly',async t=>{
+  // EOF arrives while a finished request is still waiting for its session close receipt.
+  const racing=await server(t,{holdClose:true},{controlMs:200})
+  racing.begin('research',racing.base)
+  await until(()=>racing.count('session')===1)
+  assert.equal(await racing.stop(),1)
+  assert.deepEqual([racing.count('run:hello'),racing.count('session:catalog'),racing.count('cleanup')],[1,1,1])
+  // An idle expiry whose close is refused has no caller to tell.
+  const idle=await server(t,{},{idleMs:300})
+  ok(await idle.ask({keepSession:true}))
+  idle.set({closeFails:true})
+  await until(()=>idle.count('session')===1)
+  idle.set({})
+  assert.equal(await idle.stop(),1)
+  assert.deepEqual([idle.count('session:catalog'),idle.count('cleanup')],[1,1])
+})
+
 test('EOF and SIGTERM together run one shutdown',async t=>{
   const s=await server(t,{slowExitMs:300})
   await s.ask({keepSession:true})
